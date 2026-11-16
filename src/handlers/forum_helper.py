@@ -222,49 +222,45 @@ def clean_prompt_for_display(prompt_text: str) -> str:
 
 def generate_topic_name(prompt_text: str, default_prefix: str = "Conversa") -> str:
     """
-    Generate a clean, readable topic name for Telegram forum topic with dynamic emoji icon.
+    Generate a clean, readable topic name for Telegram forum topic without emoji prefix.
     """
     cleaned = clean_prompt_for_display(prompt_text)
     now_str = datetime.now().strftime("%d/%m %H:%M")
 
-    emoji_char, _ = detect_topic_icon_from_prompt(prompt_text)
-
     if not cleaned:
-        return f"{emoji_char} {default_prefix} {now_str}"
+        return f"{default_prefix} {now_str}"
 
     if cleaned.startswith("[Attached Voice Note:"):
         if "User's note:" in cleaned:
-            note = cleaned.split("User's note:")[-1].strip()
-            title = f"{emoji_char} {note}"
+            title = cleaned.split("User's note:")[-1].strip()
         else:
-            title = f"🎙️ Áudio {now_str}"
+            title = f"Áudio {now_str}"
         return title[:128]
 
     if cleaned.startswith("[Attached Image:"):
         # Check if there is user text
         lines = [line.strip() for line in cleaned.splitlines() if line.strip() and not line.startswith("[Attached Image:")]
         if lines:
-            title = f"{emoji_char} {lines[0]}"
+            title = lines[0]
         else:
             img_count = cleaned.count("[Attached Image:")
             img_desc = f"{img_count} Imagens" if img_count > 1 else "Imagem"
-            title = f"🖼️ {img_desc} {now_str}"
+            title = f"{img_desc} {now_str}"
         return title[:128]
 
     if cleaned.startswith("[Attached Audio File:"):
         if "User's note:" in cleaned:
-            note = cleaned.split("User's note:")[-1].strip()
-            title = f"{emoji_char} {note}"
+            title = cleaned.split("User's note:")[-1].strip()
         else:
-            title = f"🎵 Áudio {now_str}"
+            title = f"Áudio {now_str}"
         return title[:128]
 
     if cleaned.startswith("[Attached Document:"):
         doc_m = re.search(r"doc_\d+_(.+?)(?:\s+\(Use view_file|\n)", cleaned)
         if doc_m:
-            title = f"{emoji_char} {doc_m.group(1)}"
+            title = doc_m.group(1)
         else:
-            title = f"📄 Documento {now_str}"
+            title = f"Documento {now_str}"
         return title[:128]
 
     # Plain text: pick first non-empty line
@@ -280,11 +276,7 @@ def generate_topic_name(prompt_text: str, default_prefix: str = "Conversa") -> s
     if not first_line:
         first_line = f"{default_prefix} {now_str}"
 
-    # If first_line already starts with an emoji, don't duplicate
-    if any(first_line.startswith(e) for e in [emoji_char, "💬", "🎙️", "🖼️", "🎵", "📄", "💻", "🤖", "🎬"]):
-        title = first_line
-    else:
-        title = f"{emoji_char} {first_line}"
+    title = first_line
 
     if len(title) > 120:
         title = title[:117] + "..."

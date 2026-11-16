@@ -425,15 +425,15 @@ async def _handle_general_forum_message(
                     await safe_send(context.bot, chat.id, chunk, thread_id=target_thread_id)
 
                 # If topic was initially created with generic voice placeholder, refine with detected icon & topic
-                if topic_name.startswith("🎙️ Áudio") and response_text:
+                if topic_name.startswith("Áudio") and response_text:
                     try:
-                        em, refined_icon_id = detect_topic_icon_from_prompt(response_text)
+                        _, refined_icon_id = detect_topic_icon_from_prompt(response_text)
                         cand_lines = [l.strip() for l in clean_prompt_for_display(response_text).splitlines() if l.strip() and not l.strip().startswith(("#", "-", "*", ">"))]
                         first_cand = cand_lines[0] if cand_lines else ""
                         first_cand = re.sub(r"[*_`#~\[\]\(\)]", "", first_cand).strip()
                         first_cand = re.sub(r"^([0-9]+\.|\-|\*)\s*", "", first_cand).strip()
                         if first_cand:
-                            refined_title = f"{em} {first_cand}"
+                            refined_title = first_cand
                             if len(refined_title) > 120:
                                 refined_title = refined_title[:117] + "..."
                             await edit_forum_topic_with_retry(
@@ -466,7 +466,7 @@ async def execute_terminal_command(update: Update, context: ContextTypes.DEFAULT
     if is_general:
         # Create topic for terminal command, never post to General
         cmd_preview = command if len(command) <= 50 else command[:47] + "..."
-        topic_name = f"💻 $ {cmd_preview}"
+        topic_name = f"$ {cmd_preview}"
         topic = await create_forum_topic_with_retry(
             bot=context.bot,
             chat_id=chat.id,

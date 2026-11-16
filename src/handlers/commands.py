@@ -218,7 +218,7 @@ async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     # 1. In General topic of a forum supergroup:
     if is_general:
-        topic_name = f"💬 Nova Conversa {now_str}"
+        topic_name = f"Nova Conversa {now_str}"
         topic = await create_forum_topic_with_retry(
             bot=context.bot,
             chat_id=chat.id,
@@ -276,7 +276,7 @@ async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await safe_reply(msg, "⚠️ A terminal command is currently running. Please /cancel it first.")
         return
 
-    topic_name = f"💬 Nova Conversa {now_str}"
+    topic_name = f"Nova Conversa {now_str}"
     topic = await create_forum_topic_with_retry(
         bot=context.bot,
         chat_id=chat.id,

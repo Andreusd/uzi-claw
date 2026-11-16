@@ -69,14 +69,14 @@ class TestForumTopics(unittest.TestCase):
         self.assertFalse(is_forum_general_chat(group_chat, msg_gen1))
 
     def test_generate_topic_name(self):
-        # Neutral text -> default chat icon
+        # Neutral text -> clean topic name without emoji prefix
         name_neutral = generate_topic_name("Olá como vai você")
-        self.assertTrue(name_neutral.startswith("💬 Olá como vai você"))
+        self.assertTrue(name_neutral.startswith("Olá como vai você"))
         self.assertLessEqual(len(name_neutral), 128)
 
-        # Code / dev text -> computer icon
+        # Code / dev text -> clean topic name without emoji prefix
         name_code = generate_topic_name("Deploy application to production")
-        self.assertTrue(name_code.startswith("💻 Deploy application to production"))
+        self.assertTrue(name_code.startswith("Deploy application to production"))
         self.assertLessEqual(len(name_code), 128)
 
         # Long text truncated
@@ -85,21 +85,21 @@ class TestForumTopics(unittest.TestCase):
         self.assertLessEqual(len(name2), 128)
         self.assertTrue(name2.endswith("..."))
 
-        # Voice note with user note (semantic detection on note)
+        # Voice note with user note (clean topic name)
         name_voice = generate_topic_name("[Attached Voice Note: /path/voice.ogg]\nUser's note: Deploy script")
-        self.assertEqual(name_voice, "💻 Deploy script")
+        self.assertEqual(name_voice, "Deploy script")
 
         # Voice note without user note
         name_voice_raw = generate_topic_name("[Attached Voice Note: /path/voice.ogg]")
-        self.assertTrue(name_voice_raw.startswith("🎙️ Áudio"))
+        self.assertTrue(name_voice_raw.startswith("Áudio"))
 
         # Image with note
         name_img = generate_topic_name("[Attached Image: /path/img.jpg]\nFix this UI bug")
-        self.assertEqual(name_img, "💻 Fix this UI bug")
+        self.assertEqual(name_img, "Fix this UI bug")
 
         # Image without note
         name_img_raw = generate_topic_name("[Attached Image: /path/img.jpg]")
-        self.assertTrue(name_img_raw.startswith("🖼️ Imagem"))
+        self.assertTrue(name_img_raw.startswith("Imagem"))
 
     def test_get_topic_icon_id(self):
         # Default / neutral text -> chat icon
