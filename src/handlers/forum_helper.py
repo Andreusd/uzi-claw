@@ -153,6 +153,12 @@ def detect_topic_icon_from_prompt(
                 return detect_topic_icon_from_prompt(note)
         return "🎵", FORUM_TOPIC_ICONS["audio"]
 
+    if cleaned.startswith("[Attached Video:"):
+        lines = [line.strip() for line in cleaned.splitlines() if line.strip() and not line.startswith("[Attached Video:")]
+        if lines:
+            return detect_topic_icon_from_prompt(" ".join(lines))
+        return "🎬", FORUM_TOPIC_ICONS["video"]
+
     if cleaned.startswith("[Attached Document:"):
         doc_m = re.search(r"doc_\d+_(.+?)(?:\s+\(Use view_file|\n)", cleaned)
         doc_name = doc_m.group(1).lower() if doc_m else ""
@@ -253,6 +259,17 @@ def generate_topic_name(prompt_text: str, default_prefix: str = "Conversa") -> s
             title = cleaned.split("User's note:")[-1].strip()
         else:
             title = f"Áudio {now_str}"
+        return title[:128]
+
+    if cleaned.startswith("[Attached Video:"):
+        # Check if there is user text
+        lines = [line.strip() for line in cleaned.splitlines() if line.strip() and not line.startswith("[Attached Video:")]
+        if lines:
+            title = lines[0]
+        else:
+            vid_count = cleaned.count("[Attached Video:")
+            vid_desc = f"{vid_count} Vídeos" if vid_count > 1 else "Vídeo"
+            title = f"{vid_desc} {now_str}"
         return title[:128]
 
     if cleaned.startswith("[Attached Document:"):
@@ -428,6 +445,11 @@ def format_user_prompt_preview(msg: Optional[Message], prompt_text: str, origin:
 
     if cleaned.startswith("[Attached Document:"):
         return f"{user_label} 📄 _(Documento anexado)_"
+
+    if cleaned.startswith("[Attached Video:"):
+        lines = [line.strip() for line in cleaned.splitlines() if line.strip() and not line.startswith("[Attached Video:")]
+        extra = f"\n_{lines[0]}_" if lines else ""
+        return f"{user_label} 🎬 _(Vídeo anexado){extra}_"
 
     if cleaned.startswith("[Attached Audio File:"):
         return f"{user_label} 🎵 _(Arquivo de áudio)_"

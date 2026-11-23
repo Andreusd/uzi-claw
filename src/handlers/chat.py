@@ -99,7 +99,7 @@ async def prepare_prompt_from_messages(messages: list[Message], context: Context
     if len(messages) == 1:
         msg = messages[0]
         # 1. Voice Message (.ogg Opus)
-        if msg.voice:
+        if getattr(msg, "voice", None) and isinstance(getattr(msg.voice, "file_id", None), str):
             file_id = msg.voice.file_id
             filename = f"voice_{msg.message_id}_{file_id[:8]}.ogg"
             local_path = MEDIA_DIR / filename
@@ -113,7 +113,7 @@ async def prepare_prompt_from_messages(messages: list[Message], context: Context
             return prompt_text, "🎙️ Processing voice message..."
 
         # 2. Photo
-        if msg.photo:
+        if getattr(msg, "photo", None) and isinstance(msg.photo, (list, tuple)) and len(msg.photo) > 0 and isinstance(getattr(msg.photo[-1], "file_id", None), str):
             photo = msg.photo[-1]  # Highest resolution
             file_id = photo.file_id
             filename = f"photo_{msg.message_id}_{file_id[:8]}.jpg"
@@ -128,7 +128,7 @@ async def prepare_prompt_from_messages(messages: list[Message], context: Context
             return prompt_text, "🖼️ Processing image..."
 
         # 3. Audio file (MP3, WAV, etc.)
-        if msg.audio:
+        if getattr(msg, "audio", None) and isinstance(getattr(msg.audio, "file_id", None), str):
             file_id = msg.audio.file_id
             orig_ext = Path(msg.audio.file_name).suffix if msg.audio.file_name else ".mp3"
             filename = f"audio_{msg.message_id}_{file_id[:8]}{orig_ext}"
@@ -143,7 +143,7 @@ async def prepare_prompt_from_messages(messages: list[Message], context: Context
             return prompt_text, "🎵 Processing audio file..."
 
         # 4. Document (e.g. image or other file sent uncompressed)
-        if msg.document:
+        if getattr(msg, "document", None) and isinstance(getattr(msg.document, "file_id", None), str):
             file_id = msg.document.file_id
             orig_name = msg.document.file_name or "file"
             safe_name = "".join(c for c in orig_name if c.isalnum() or c in "._- ")
@@ -158,7 +158,24 @@ async def prepare_prompt_from_messages(messages: list[Message], context: Context
             )
             return prompt_text, f"📄 Processing document ({orig_name})..."
 
-        # 5. Plain text
+        # 5. Video
+        video = getattr(msg, "video", None)
+        if video and isinstance(getattr(video, "file_id", None), str):
+            file_id = video.file_id
+            orig_name = getattr(video, "file_name", None) or "video.mp4"
+            orig_ext = Path(orig_name).suffix or ".mp4"
+            filename = f"video_{msg.message_id}_{file_id[:8]}{orig_ext}"
+            local_path = MEDIA_DIR / filename
+            await download_telegram_file_with_retry(context.bot, file_id, local_path)
+            caption = msg.caption.strip() if msg.caption else ""
+            user_request = caption if caption else "Please inspect the attached video and assist me with it."
+            prompt_text = (
+                f"[Attached Video: {local_path} (Use view_file to inspect)]\n\n"
+                f"{user_request}"
+            )
+            return prompt_text, "🎬 Processing video..."
+
+        # 6. Plain text
         if msg.text:
             return msg.text.strip(), "🤖 *UziClaw:* Initializing..."
 
@@ -170,22 +187,29 @@ async def prepare_prompt_from_messages(messages: list[Message], context: Context
 
     download_tasks = []
     for msg in messages:
-        if msg.photo:
+        if getattr(msg, "photo", None) and isinstance(msg.photo, (list, tuple)) and len(msg.photo) > 0 and isinstance(getattr(msg.photo[-1], "file_id", None), str):
             photo = msg.photo[-1]
             filename = f"photo_{msg.message_id}_{photo.file_id[:8]}.jpg"
             local_path = MEDIA_DIR / filename
             download_tasks.append((photo.file_id, local_path, "image", None))
-        elif msg.document:
-            orig_name = msg.document.file_name or "file"
+        elif getattr(msg, "document", None) and isinstance(getattr(msg.document, "file_id", None), str):
+            orig_name = getattr(msg.document, "file_name", None) or "file"
             safe_name = "".join(c for c in orig_name if c.isalnum() or c in "._- ")
             filename = f"doc_{msg.message_id}_{safe_name}"
             local_path = MEDIA_DIR / filename
             download_tasks.append((msg.document.file_id, local_path, "document", orig_name))
-        elif msg.audio:
-            orig_ext = Path(msg.audio.file_name).suffix if msg.audio.file_name else ".mp3"
+        elif getattr(msg, "audio", None) and isinstance(getattr(msg.audio, "file_id", None), str):
+            orig_name = getattr(msg.audio, "file_name", None)
+            orig_ext = Path(orig_name).suffix if orig_name else ".mp3"
             filename = f"audio_{msg.message_id}_{msg.audio.file_id[:8]}{orig_ext}"
             local_path = MEDIA_DIR / filename
             download_tasks.append((msg.audio.file_id, local_path, "audio", None))
+        elif getattr(msg, "video", None) and isinstance(getattr(msg.video, "file_id", None), str):
+            orig_name = getattr(msg.video, "file_name", None) or "video.mp4"
+            orig_ext = Path(orig_name).suffix or ".mp4"
+            filename = f"video_{msg.message_id}_{msg.video.file_id[:8]}{orig_ext}"
+            local_path = MEDIA_DIR / filename
+            download_tasks.append((msg.video.file_id, local_path, "video", None))
 
     if not download_tasks:
         # Fallback to plain text if any message had text
@@ -207,6 +231,8 @@ async def prepare_prompt_from_messages(messages: list[Message], context: Context
             attachment_lines.append(f"[Attached Document: {path} (Use view_file to inspect)]")
         elif kind == "audio":
             attachment_lines.append(f"[Attached Audio File: {path} (Use view_file to inspect/listen)]")
+        elif kind == "video":
+            attachment_lines.append(f"[Attached Video: {path} (Use view_file to inspect)]")
 
     img_count = sum(1 for _, _, k, _ in download_tasks if k == "image")
     if combined_caption:
@@ -557,12 +583,21 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not msg or not chat:
         return
 
+    def _msg_has_media(m: Any) -> bool:
+        return bool(
+            (getattr(m, "photo", None) and isinstance(m.photo, (list, tuple)) and len(m.photo) > 0 and isinstance(getattr(m.photo[-1], "file_id", None), str))
+            or (getattr(m, "video", None) and isinstance(getattr(m.video, "file_id", None), str))
+            or (getattr(m, "voice", None) and isinstance(getattr(m.voice, "file_id", None), str))
+            or (getattr(m, "audio", None) and isinstance(getattr(m.audio, "file_id", None), str))
+            or (getattr(m, "document", None) and isinstance(getattr(m.document, "file_id", None), str))
+        )
+
     # Check if this message is part of an album / media group
     media_group_id = getattr(msg, "media_group_id", None)
     is_media_group = (
         bool(media_group_id)
         and isinstance(media_group_id, str)
-        and bool(msg.photo or msg.document or msg.audio)
+        and _msg_has_media(msg)
     )
     if is_media_group:
         raw_thread_id = getattr(msg, "message_thread_id", None)
@@ -596,7 +631,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     # 1. Direct terminal mode (no LLM involved)
     if session.terminal_mode:
         # Handle media gracefully
-        has_media = any(m.photo or m.voice or m.audio or m.document for m in messages)
+        has_media = any(_msg_has_media(m) for m in messages)
         if has_media:
             await safe_reply(
                 target_msg,

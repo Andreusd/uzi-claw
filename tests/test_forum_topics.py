@@ -101,6 +101,14 @@ class TestForumTopics(unittest.TestCase):
         name_img_raw = generate_topic_name("[Attached Image: /path/img.jpg]")
         self.assertTrue(name_img_raw.startswith("Imagem"))
 
+        # Video with note
+        name_vid = generate_topic_name("[Attached Video: /path/vid.mp4]\nAnalyze this footage")
+        self.assertEqual(name_vid, "Analyze this footage")
+
+        # Video without note
+        name_vid_raw = generate_topic_name("[Attached Video: /path/vid.mp4]")
+        self.assertTrue(name_vid_raw.startswith("Vídeo"))
+
     def test_get_topic_icon_id(self):
         # Default / neutral text -> chat icon
         self.assertEqual(get_topic_icon_id("Hello there"), FORUM_TOPIC_ICONS["chat"])
@@ -136,6 +144,12 @@ class TestForumTopics(unittest.TestCase):
         self.assertEqual(
             get_topic_icon_id("[Attached Audio File: /path/audio.mp3]"),
             FORUM_TOPIC_ICONS["audio"],
+        )
+
+        # Video file
+        self.assertEqual(
+            get_topic_icon_id("[Attached Video: /path/video.mp4]"),
+            FORUM_TOPIC_ICONS["video"],
         )
 
         # Document: python script -> code

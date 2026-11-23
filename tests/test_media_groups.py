@@ -215,6 +215,54 @@ class TestMediaGroups(unittest.TestCase):
         self.assertIn("Review these scripts", prompt)
         self.assertIn("Processing 2 files", status)
 
+    def test_prepare_prompt_from_messages_single_video(self):
+        """Test prepare_prompt_from_messages with a single video message."""
+        video = MagicMock(file_id="vid12345678", file_name="demo.mp4")
+        msg = MagicMock(
+            message_id=401,
+            photo=None,
+            voice=None,
+            audio=None,
+            document=None,
+            video=video,
+            caption="The drag/scroll feature is laggy",
+        )
+
+        bot_mock = MagicMock()
+        mock_file = MagicMock()
+        mock_file.download_to_drive = AsyncMock()
+        bot_mock.get_file = AsyncMock(return_value=mock_file)
+        ctx = MagicMock(bot=bot_mock)
+
+        prompt, status = asyncio.run(prepare_prompt_from_messages([msg], ctx))
+
+        self.assertIn("[Attached Video:", prompt)
+        self.assertIn("video_401_vid12345.mp4", prompt)
+        self.assertIn("The drag/scroll feature is laggy", prompt)
+        self.assertEqual(status, "🎬 Processing video...")
+
+    def test_prepare_prompt_from_messages_multiple_videos(self):
+        """Test prepare_prompt_from_messages with multiple video messages."""
+        video1 = MagicMock(file_id="vid11111111", file_name="part1.mp4")
+        msg1 = MagicMock(message_id=501, photo=None, voice=None, audio=None, document=None, video=video1, caption=None)
+
+        video2 = MagicMock(file_id="vid22222222", file_name="part2.mp4")
+        msg2 = MagicMock(message_id=502, photo=None, voice=None, audio=None, document=None, video=video2, caption="Watch these two recordings")
+
+        bot_mock = MagicMock()
+        mock_file = MagicMock()
+        mock_file.download_to_drive = AsyncMock()
+        bot_mock.get_file = AsyncMock(return_value=mock_file)
+        ctx = MagicMock(bot=bot_mock)
+
+        prompt, status = asyncio.run(prepare_prompt_from_messages([msg1, msg2], ctx))
+
+        self.assertIn("[Attached Video:", prompt)
+        self.assertIn("video_501_vid11111.mp4", prompt)
+        self.assertIn("video_502_vid22222.mp4", prompt)
+        self.assertIn("Watch these two recordings", prompt)
+        self.assertIn("Processing 2 files", status)
+
 
 if __name__ == "__main__":
     unittest.main()

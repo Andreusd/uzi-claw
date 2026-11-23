@@ -201,10 +201,11 @@ def create_application() -> Application:
     app.add_handler(CommandHandler("desligar", cmd_shutdown))
     app.add_handler(CommandHandler("stop", cmd_shutdown))
 
-    # General text and media messages (photos, voice notes, audio, documents)
+    # General text and media messages (photos, videos, voice notes, audio, documents)
     media_filters = (
         filters.TEXT
         | filters.PHOTO
+        | filters.VIDEO
         | filters.VOICE
         | filters.AUDIO
         | filters.Document.ALL
