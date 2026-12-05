@@ -130,103 +130,175 @@ if HAS_DBUS:
     class DBusMenu(dbus.service.Object):
         """Implements com.canonical.dbusmenu D-Bus interface for top-panel dropdown."""
 
+        # Fixed, non-overlapping item IDs so optional status/action rows never
+        # shift IDs or cause GNOME AppIndicator to reuse a separator widget for a button.
+        ID_HEADER = 1
+        ID_STATUS = 2
+        ID_CHAT = 3
+        ID_DIR = 4
+        ID_AUTOPILOT = 5
+        ID_SEP_TOP = 6
+        ID_INTERRUPT = 7
+        ID_RESET = 8
+        ID_SEP_ACTIONS = 9
+        ID_VIEW_LOGS = 10
+        ID_EDIT_CONFIG = 11
+        ID_RESTART = 12
+        ID_STOP = 13
+
         def __init__(self, bus: dbus.Bus, object_path: str, app: "TelegramBridgeTrayApp"):
             super().__init__(bus, object_path)
             self.app = app
             self.revision = 1
-            self.callbacks: dict[int, Callable[[], None]] = {}
+            self.callbacks: dict[int, Callable[[], None]] = {
+                self.ID_INTERRUPT: self.app.interrupt_current_task,
+                self.ID_RESET: self.app.reset_current_session,
+                self.ID_VIEW_LOGS: open_terminal_logs,
+                self.ID_EDIT_CONFIG: open_config_file,
+                self.ID_RESTART: self.app.restart_service,
+                self.ID_STOP: self.app.stop_service,
+            }
 
-        def _add_menu_item(self, items: list, item_id: int, label: str, enabled: bool = True, callback: Optional[Callable[[], None]] = None) -> int:
-            empty_children = dbus.Array([], signature="v")
-            if callback:
-                self.callbacks[item_id] = callback
-            
+        def _make_item_props(self, label: str, enabled: bool = True) -> dbus.Dictionary:
+            return dbus.Dictionary({
+                "type": dbus.String("standard", variant_level=1),
+                "label": dbus.String(label, variant_level=1),
+                "enabled": dbus.Boolean(enabled, variant_level=1),
+                "visible": dbus.Boolean(True, variant_level=1),
+            }, signature="sv")
+
+        def _make_separator_props(self) -> dbus.Dictionary:
+            return dbus.Dictionary({
+                "type": dbus.String("separator", variant_level=1),
+                "label": dbus.String("", variant_level=1),
+                "visible": dbus.Boolean(True, variant_level=1),
+            }, signature="sv")
+
+        def _build_menu_items(self) -> list[tuple[int, dbus.Dictionary]]:
+            items: list[tuple[int, dbus.Dictionary]] = []
+
+            # 1. Header (Title)
             items.append((
-                dbus.Int32(item_id),
-                dbus.Dictionary({
-                    "label": dbus.String(label, variant_level=1),
-                    "enabled": dbus.Boolean(enabled, variant_level=1),
-                }, signature="sv"),
-                empty_children
+                self.ID_HEADER,
+                self._make_item_props("🐾 UziClaw Telegram Bridge", enabled=False),
             ))
-            return item_id + 1
 
-        def _add_separator(self, items: list, item_id: int) -> int:
-            empty_children = dbus.Array([], signature="v")
-            items.append((
-                dbus.Int32(item_id),
-                dbus.Dictionary({"type": dbus.String("separator", variant_level=1)}, signature="sv"),
-                empty_children
-            ))
-            return item_id + 1
-
-        def _build_header(self, items: list, item_id: int) -> int:
-            return self._add_menu_item(items, item_id, "🐾 UziClaw Telegram Bridge", enabled=False)
-
-        def _build_status_details(self, items: list, item_id: int, is_running: bool, run_desc: str, session_info: dict) -> int:
+            # 2. Status details
+            is_running, run_desc, session_info = self.app.get_activity_status()
             status_bullet = "⚡" if is_running else "🟢"
             status_text = f"{status_bullet} Status: {run_desc}"
-            item_id = self._add_menu_item(items, item_id, f"    {status_text}", enabled=False)
+            items.append((
+                self.ID_STATUS,
+                self._make_item_props(f"    {status_text}", enabled=False),
+            ))
 
             if session_info:
                 if session_info.get("cid"):
                     cid_preview = session_info["cid"][:8] + "..." if len(session_info["cid"]) > 10 else session_info["cid"]
-                    item_id = self._add_menu_item(items, item_id, f"    💬 Chat: {cid_preview}", enabled=False)
+                    items.append((
+                        self.ID_CHAT,
+                        self._make_item_props(f"    💬 Chat: {cid_preview}", enabled=False),
+                    ))
 
                 if session_info.get("cwd"):
                     cwd_name = Path(session_info["cwd"]).name or session_info["cwd"]
-                    item_id = self._add_menu_item(items, item_id, f"    📁 Dir: {cwd_name}", enabled=False)
+                    items.append((
+                        self.ID_DIR,
+                        self._make_item_props(f"    📁 Dir: {cwd_name}", enabled=False),
+                    ))
 
                 if "autopilot" in session_info:
                     ap_text = "Enabled (auto-run)" if session_info["autopilot"] else "Disabled (ask)"
-                    item_id = self._add_menu_item(items, item_id, f"    🤖 Autopilot: {ap_text}", enabled=False)
+                    items.append((
+                        self.ID_AUTOPILOT,
+                        self._make_item_props(f"    🤖 Autopilot: {ap_text}", enabled=False),
+                    ))
 
-            return item_id
+            # Separator
+            items.append((self.ID_SEP_TOP, self._make_separator_props()))
 
-        def _build_actions(self, items: list, item_id: int, is_running: bool) -> int:
+            # 3. Actions
             if is_running:
-                item_id = self._add_menu_item(items, item_id, "🛑 Interrupt Running Task", callback=self.app.interrupt_current_task)
+                items.append((
+                    self.ID_INTERRUPT,
+                    self._make_item_props("🛑 Interrupt Running Task", enabled=True),
+                ))
 
-            item_id = self._add_menu_item(items, item_id, "🆕 Start Fresh Conversation", callback=self.app.reset_current_session)
-            item_id = self._add_separator(items, item_id)
-            item_id = self._add_menu_item(items, item_id, "📋 View Live Logs (Terminal)", callback=open_terminal_logs)
-            item_id = self._add_menu_item(items, item_id, "⚙️ Edit Configuration (.env)", callback=open_config_file)
-            item_id = self._add_menu_item(items, item_id, "🔄 Restart Bridge Service", callback=self.app.restart_service)
-            item_id = self._add_menu_item(items, item_id, "⏹️ Stop Bridge Service", callback=self.app.stop_service)
-            
-            return item_id
+            items.append((
+                self.ID_RESET,
+                self._make_item_props("🆕 Start Fresh Conversation", enabled=True),
+            ))
+            items.append((self.ID_SEP_ACTIONS, self._make_separator_props()))
+            items.append((
+                self.ID_VIEW_LOGS,
+                self._make_item_props("📋 View Live Logs (Terminal)", enabled=True),
+            ))
+            items.append((
+                self.ID_EDIT_CONFIG,
+                self._make_item_props("⚙️ Edit Configuration (.env)", enabled=True),
+            ))
+            items.append((
+                self.ID_RESTART,
+                self._make_item_props("🔄 Restart Bridge Service", enabled=True),
+            ))
+            items.append((
+                self.ID_STOP,
+                self._make_item_props("⏹️ Stop Bridge Service", enabled=True),
+            ))
+
+            return items
 
         @dbus.service.method("com.canonical.dbusmenu", in_signature="iias", out_signature="u(ia{sv}av)")
         def GetLayout(self, parent_id: int, recursion_depth: int, property_names: list):
-            items = []
-            self.callbacks.clear()
-            item_id = 1
+            empty_children = dbus.Array([], signature="v")
+            menu_items = self._build_menu_items()
 
-            empty_props = dbus.Dictionary({}, signature="sv")
+            if int(parent_id) != 0:
+                items_by_id = dict(menu_items)
+                props = items_by_id.get(int(parent_id), dbus.Dictionary({}, signature="sv"))
+                return (dbus.UInt32(self.revision), (dbus.Int32(parent_id), props, empty_children))
 
-            # 1. Header (Title)
-            item_id = self._build_header(items, item_id)
-
-            # 2. Status details
-            is_running, run_desc, session_info = self.app.get_activity_status()
-            item_id = self._build_status_details(items, item_id, is_running, run_desc, session_info)
-
-            # Separator
-            item_id = self._add_separator(items, item_id)
-
-            # 3. Actions
-            item_id = self._build_actions(items, item_id, is_running)
-
-            root = (dbus.Int32(0), empty_props, dbus.Array(items, signature="(ia{sv}av)"))
+            children = [
+                (dbus.Int32(item_id), props, empty_children)
+                for item_id, props in menu_items
+            ]
+            root_props = dbus.Dictionary({
+                "children-display": dbus.String("submenu", variant_level=1),
+            }, signature="sv")
+            root = (dbus.Int32(0), root_props, dbus.Array(children, signature="(ia{sv}av)"))
             return (dbus.UInt32(self.revision), root)
 
         @dbus.service.method("com.canonical.dbusmenu", in_signature="aias", out_signature="a(ia{sv})")
         def GetGroupProperties(self, ids: list, property_names: list):
-            return []
+            items_by_id = dict(self._build_menu_items())
+            wanted_props = set(str(p) for p in property_names) if property_names else None
+            result = []
+            for raw_id in ids:
+                item_id = int(raw_id)
+                props = items_by_id.get(item_id)
+                if props is None:
+                    continue
+                if wanted_props is not None:
+                    filtered = dbus.Dictionary(
+                        {k: v for k, v in props.items() if str(k) in wanted_props},
+                        signature="sv",
+                    )
+                else:
+                    filtered = props
+                result.append((dbus.Int32(item_id), filtered))
+            return dbus.Array(result, signature="(ia{sv})")
 
         @dbus.service.method("com.canonical.dbusmenu", in_signature="is", out_signature="v")
         def GetProperty(self, id: int, name: str):
-            return ""
+            items_by_id = dict(self._build_menu_items())
+            props = items_by_id.get(int(id))
+            if props and str(name) in props:
+                return props[str(name)]
+            return dbus.String("")
+
+        @dbus.service.method("com.canonical.dbusmenu", in_signature="i", out_signature="b")
+        def AboutToShow(self, id: int):
+            return dbus.Boolean(False)
 
         @dbus.service.method("com.canonical.dbusmenu", in_signature="isvu", out_signature="")
         def Event(self, id: int, event_id: str, data: str, timestamp: int):
@@ -265,6 +337,7 @@ if HAS_DBUS:
             self._last_register_attempt = 0.0
             self._timer_id = None
             self._is_screen_locked = False
+            self._last_menu_state = None
 
             self._setup_screensaver_listener()
             self.register_tray()
@@ -397,7 +470,7 @@ if HAS_DBUS:
             return False, "Online (Idle)", {}
 
         def refresh_state(self):
-            is_running, desc, _ = self.get_activity_status()
+            is_running, desc, session_info = self.get_activity_status()
             if is_running:
                 icon = "uziclaw-active"
                 title = f"UziClaw: {desc}"
@@ -406,7 +479,19 @@ if HAS_DBUS:
                 title = "UziClaw: Online"
 
             icon_changed = self.sni.update_icon(icon, title)
-            if icon_changed:
+            session_key = (
+                (
+                    session_info.get("cid"),
+                    session_info.get("cwd"),
+                    session_info.get("autopilot"),
+                    "autopilot" in session_info,
+                )
+                if session_info
+                else None
+            )
+            menu_state = (is_running, desc, session_key)
+            if icon_changed or menu_state != self._last_menu_state:
+                self._last_menu_state = menu_state
                 self.menu.notify_update()
 
         def periodic_check(self):
