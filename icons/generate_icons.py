@@ -216,12 +216,6 @@ def main():
     draw_crab("uziclaw-active", badge_color=(0.2, 0.85, 0.3, 1.0))
     draw_crab("uziclaw-error", badge_color=(0.9, 0.25, 0.2, 1.0))
 
-    # Also generate telegram-bridge aliases for backwards compatibility
-    draw_crab("telegram-bridge")
-    draw_crab("telegram-bridge-symbolic")
-    draw_crab("telegram-bridge-active", badge_color=(0.2, 0.85, 0.3, 1.0))
-    draw_crab("telegram-bridge-error", badge_color=(0.9, 0.25, 0.2, 1.0))
-
 
 if __name__ == "__main__":
     main()

@@ -17,8 +17,6 @@ class TestTrayComponent(unittest.TestCase):
         self.assertTrue(icons_path.exists(), "icons directory should exist")
         self.assertTrue((icons_path / "uziclaw.png").exists(), "uziclaw.png missing")
         self.assertTrue((icons_path / "uziclaw-active.png").exists(), "uziclaw-active.png missing")
-        self.assertTrue((icons_path / "telegram-bridge.png").exists(), "telegram-bridge.png missing")
-        self.assertTrue((icons_path / "telegram-bridge-active.png").exists(), "telegram-bridge-active.png missing")
 
     def test_headless_fallback(self):
         """Verify start_tray_in_background falls back gracefully when display is missing."""

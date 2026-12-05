@@ -26,8 +26,8 @@ A secure, private Telegram Bot bridge connected directly to your local Antigravi
 ├── main.py                     # Bot entrypoint (starts bot and optional tray)
 ├── uziclaw.service             # Systemd service unit definition
 ├── icons/                      # Flat monochrome symbolic icons for system tray
-│   ├── telegram-bridge.png     # Idle / online indicator
-│   ├── telegram-bridge-active.png # Running agent turn indicator
+│   ├── uziclaw.png             # Idle / online indicator
+│   ├── uziclaw-active.png      # Running agent turn indicator
 │   └── generate_icons.py       # Cairo icon generator script
 ├── src/
 │   ├── config.py               # Environment & path configuration

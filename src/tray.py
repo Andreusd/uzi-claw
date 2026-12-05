@@ -1,4 +1,4 @@
-"""Native Linux system tray indicator (StatusNotifierItem + DBusMenu) for UziClaw Telegram Bridge."""
+"""Native Linux system tray indicator (StatusNotifierItem + DBusMenu) for UziClaw."""
 
 import os
 import sys
@@ -61,7 +61,7 @@ if HAS_DBUS:
             if prop == "Category":
                 return "ApplicationStatus"
             elif prop == "Id":
-                return "uziclaw-bridge"
+                return "uziclaw"
             elif prop == "Title":
                 return self.title
             elif prop == "Status":
@@ -80,7 +80,7 @@ if HAS_DBUS:
         def GetAll(self, interface: str):
             return {
                 "Category": "ApplicationStatus",
-                "Id": "uziclaw-bridge",
+                "Id": "uziclaw",
                 "Title": self.title,
                 "Status": self.status,
                 "IconName": self.icon_name,
@@ -180,7 +180,7 @@ if HAS_DBUS:
             # 1. Header (Title)
             items.append((
                 self.ID_HEADER,
-                self._make_item_props("🐾 UziClaw Telegram Bridge", enabled=False),
+                self._make_item_props("🦀 UziClaw - Remote Agent Access", enabled=False),
             ))
 
             # 2. Status details
@@ -239,11 +239,11 @@ if HAS_DBUS:
             ))
             items.append((
                 self.ID_RESTART,
-                self._make_item_props("🔄 Restart Bridge Service", enabled=True),
+                self._make_item_props("🔄 Restart Service", enabled=True),
             ))
             items.append((
                 self.ID_STOP,
-                self._make_item_props("⏹️ Stop Bridge Service", enabled=True),
+                self._make_item_props("⏹️ Stop Service", enabled=True),
             ))
 
             return items
@@ -431,7 +431,7 @@ if HAS_DBUS:
                     # and avoids creating duplicate tray icons.
                     watcher.RegisterStatusNotifierItem(bus_service_name, dbus_interface=watcher_name)
                     self.is_registered = True
-                    logger.info("Registered Telegram Bridge tray with %s as %s", watcher_name, bus_service_name)
+                    logger.info("Registered UziClaw tray with %s as %s", watcher_name, bus_service_name)
                     return
                 except Exception as e:
                     logger.debug("Could not register with %s: %s", watcher_name, e)
@@ -669,7 +669,7 @@ class WindowsTrayManager:
             self._icon = pystray.Icon(
                 name="UziClaw",
                 icon=image,
-                title="UziClaw Telegram Bridge (Running)",
+                title="UziClaw (Running)",
                 menu=pystray.Menu(*menu_items),
             )
             self._icon.run_detached()
@@ -745,9 +745,9 @@ def start_tray_in_background(session_manager=None):
 
     try:
         app = TelegramBridgeTrayApp(session_manager=session_manager)
-        thread = threading.Thread(target=app.run, name="TelegramBridgeTray", daemon=True)
+        thread = threading.Thread(target=app.run, name="UziClawTray", daemon=True)
         thread.start()
-        logger.info("UziClaw Telegram Bridge tray icon started in background thread.")
+        logger.info("UziClaw tray icon started in background thread.")
         _active_tray_instance = app
         return app
     except Exception as e:
@@ -771,7 +771,7 @@ def stop_tray() -> None:
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     from src.session_manager import session_manager as default_sm
-    print("Starting standalone Telegram Bridge tray indicator...")
+    print("Starting standalone UziClaw tray indicator...")
     if sys.platform == "win32":
         tray = WindowsTrayManager(session_manager=default_sm)
         tray.start()
