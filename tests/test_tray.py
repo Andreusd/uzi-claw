@@ -79,6 +79,9 @@ class TestTrayComponent(unittest.TestCase):
             self.assertNotIn("Open Working Folder", joined)
             self.assertNotIn("Open Project Folder", joined)
             self.assertNotIn("Open Antigravity Brain", joined)
+            # Top status/header items should be enabled (clickable), not grayed out
+            non_sep = [item for item in menu.items if getattr(item, "text", None)]
+            self.assertTrue(all(item.enabled for item in non_sep))
 
     def test_windows_colored_menu_icons_and_hbitmap(self):
         """Verify all menu icon kinds render cleanly in color RGBA and convert to Win32 HBITMAPs."""

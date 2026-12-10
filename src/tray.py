@@ -1158,19 +1158,37 @@ class WindowsTrayManager:
         self.stop()
         self._request_main_shutdown()
 
+    def refresh_and_notify(self) -> None:
+        """Refresh tray state and show a concise Windows toast summary."""
+        self.trigger_update()
+        if not self._icon or not self._is_running:
+            return
+        try:
+            _, desc = self.get_activity_status()
+            ap = "ON" if self._is_autopilot_enabled() else "OFF"
+            lines = [f"Status: {desc}", f"Autopilot: {ap}"]
+            if self._is_mesh_enabled():
+                lines.append(self._get_mesh_label())
+            self._icon.notify("\n".join(lines), "UziClaw")
+        except Exception as e:
+            logger.debug("Failed to show Windows tray notification: %s", e)
+
     def _build_menu(self):
         return pystray.Menu(
-            _ColoredMenuItem("UziClaw", None, enabled=False, icon_key="crab"),
+            _ColoredMenuItem(
+                "UziClaw",
+                lambda icon, item: open_windows_logs(),
+                default=True,
+                icon_key="crab",
+            ),
             _ColoredMenuItem(
                 lambda item: self._get_status_label(),
-                None,
-                enabled=False,
+                lambda icon, item: self.refresh_and_notify(),
                 icon_key=self._get_status_icon_key,
             ),
             _ColoredMenuItem(
                 lambda item: self._get_mesh_label(),
-                None,
-                enabled=False,
+                lambda icon, item: open_windows_mesh_peers(),
                 visible=lambda item: self._is_mesh_enabled(),
                 icon_key=self._get_mesh_icon_key,
             ),
@@ -1196,12 +1214,6 @@ class WindowsTrayManager:
                 "View Live Logs",
                 lambda icon, item: open_windows_logs(),
                 icon_key="logs",
-            ),
-            _ColoredMenuItem(
-                "Check UziMesh Peers",
-                lambda icon, item: open_windows_mesh_peers(),
-                visible=lambda item: self._is_mesh_enabled(),
-                icon_key="mesh_peers",
             ),
             _ColoredMenuItem(
                 "Edit Configuration (.env)",
