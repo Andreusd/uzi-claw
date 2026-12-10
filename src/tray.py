@@ -695,6 +695,303 @@ def spawn_windows_delayed_restart(delay_seconds: float = 2.0) -> None:
     subprocess.Popen([target_exe, "-c", helper_code], cwd=proj_dir, creationflags=flags)
 
 
+def _enable_windows_dpi_and_dark_theme() -> None:
+    """Enable Per-Monitor DPI Awareness v2 and Windows 11 Dark Mode context menus."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        # Per-Monitor DPI Aware v2 (-4) so tray icon & popup menu are razor-sharp on HiDPI displays
+        try:
+            ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        except Exception:
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            except Exception:
+                pass
+
+        # Opt into Windows 10/11 system Dark/Light Mode for native Win32 popup menus (AllowDark = 1)
+        try:
+            uxtheme = ctypes.WinDLL("uxtheme")
+            set_preferred_app_mode = uxtheme[135]
+            set_preferred_app_mode.argtypes = [ctypes.c_int]
+            set_preferred_app_mode.restype = ctypes.c_int
+            set_preferred_app_mode(1)  # AllowDark
+
+            flush_menu_themes = uxtheme[136]
+            flush_menu_themes.argtypes = []
+            flush_menu_themes.restype = None
+            flush_menu_themes()
+        except Exception:
+            pass
+    except Exception as e:
+        logger.debug("Could not configure Windows DPI/dark theme: %s", e)
+
+
+def _get_windows_menu_icon_size() -> int:
+    """Return the DPI-scaled small icon size in pixels (e.g., 16 at 100%, 24 at 150%, 32 at 200%)."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            sm_cxsmicon = 49
+            size = int(ctypes.windll.user32.GetSystemMetrics(sm_cxsmicon))
+            if 16 <= size <= 64:
+                return size
+        except Exception:
+            pass
+    return 24
+
+
+def _render_menu_icon(kind: str, size: Optional[int] = None) -> Optional[Any]:
+    """Render a crisp, supersampled full-color RGBA icon for the Windows native tray menu."""
+    if not Image or not ImageDraw:
+        return None
+
+    target_size = size or _get_windows_menu_icon_size()
+
+    if kind == "crab":
+        return generate_tray_icon(target_size, active=False)
+
+    # Supersample 4x and downsample with LANCZOS for crisp vector-like anti-aliasing
+    scale = 4
+    s = target_size * scale
+    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    pad = int(s * 0.10)
+    cx, cy = s // 2, s // 2
+    stroke = max(4, int(s * 0.09))
+
+    if kind == "status_idle":
+        outer = int(s * 0.16)
+        inner = int(s * 0.25)
+        draw.ellipse((outer, outer, s - outer, s - outer), fill=(34, 197, 94, 70))
+        draw.ellipse((inner, inner, s - inner, s - inner), fill=(34, 197, 94, 255))
+    elif kind == "status_active":
+        outer = int(s * 0.14)
+        draw.ellipse((outer, outer, s - outer, s - outer), fill=(245, 158, 11, 255))
+        bolt = [
+            (int(s * 0.54), int(s * 0.22)),
+            (int(s * 0.34), int(s * 0.53)),
+            (int(s * 0.49), int(s * 0.53)),
+            (int(s * 0.44), int(s * 0.78)),
+            (int(s * 0.66), int(s * 0.47)),
+            (int(s * 0.51), int(s * 0.47)),
+        ]
+        draw.polygon(bolt, fill=(255, 255, 255, 255))
+    elif kind in ("mesh_online", "mesh_offline", "mesh_peers"):
+        color = (
+            (56, 189, 248, 255)
+            if kind == "mesh_online"
+            else ((59, 130, 246, 255) if kind == "mesh_peers" else (148, 163, 184, 255))
+        )
+        p1 = (cx, int(s * 0.22))
+        p2 = (int(s * 0.23), int(s * 0.74))
+        p3 = (int(s * 0.77), int(s * 0.74))
+        line_w = max(3, int(s * 0.07))
+        draw.line([p1, p2], fill=color, width=line_w)
+        draw.line([p2, p3], fill=color, width=line_w)
+        draw.line([p3, p1], fill=color, width=line_w)
+        nr = int(s * 0.13)
+        for px, py in (p1, p2, p3):
+            draw.ellipse((px - nr, py - nr, px + nr, py + nr), fill=color)
+    elif kind == "interrupt":
+        draw.ellipse((pad, pad, s - pad, s - pad), fill=(239, 68, 68, 255))
+        sq = int(s * 0.34)
+        draw.rounded_rectangle((sq, sq, s - sq, s - sq), radius=int(s * 0.05), fill=(255, 255, 255, 255))
+    elif kind == "fresh":
+        draw.ellipse((pad, pad, s - pad, s - pad), fill=(139, 92, 246, 255))
+        arm = int(s * 0.24)
+        bar = max(4, int(s * 0.10))
+        draw.rounded_rectangle((cx - bar // 2, cy - arm, cx + bar // 2, cy + arm), radius=bar // 2, fill=(255, 255, 255, 255))
+        draw.rounded_rectangle((cx - arm, cy - bar // 2, cx + arm, cy + bar // 2), radius=bar // 2, fill=(255, 255, 255, 255))
+    elif kind == "logs":
+        draw.rounded_rectangle((pad, int(s * 0.14), s - pad, int(s * 0.86)), radius=int(s * 0.14), fill=(14, 165, 233, 255))
+        lw = max(4, int(s * 0.08))
+        # Terminal ">_" glyph
+        draw.line(
+            [(int(s * 0.27), int(s * 0.36)), (int(s * 0.44), int(s * 0.50)), (int(s * 0.27), int(s * 0.64))],
+            fill=(255, 255, 255, 255),
+            width=lw,
+            joint="curve",
+        )
+        draw.line(
+            [(int(s * 0.52), int(s * 0.64)), (int(s * 0.74), int(s * 0.64))],
+            fill=(255, 255, 255, 255),
+            width=lw,
+        )
+    elif kind == "config":
+        draw.rounded_rectangle((pad, pad, s - pad, s - pad), radius=int(s * 0.20), fill=(249, 115, 22, 255))
+        lw = max(3, int(s * 0.07))
+        for y_frac, knob_x in ((0.35, 0.40), (0.65, 0.62)):
+            y = int(s * y_frac)
+            draw.line([(int(s * 0.26), y), (int(s * 0.74), y)], fill=(255, 255, 255, 220), width=lw)
+            kx = int(s * knob_x)
+            kr = int(s * 0.09)
+            draw.ellipse((kx - kr, y - kr, kx + kr, y + kr), fill=(255, 255, 255, 255))
+    elif kind == "restart":
+        box = (int(s * 0.16), int(s * 0.16), int(s * 0.84), int(s * 0.84))
+        color = (59, 130, 246, 255)
+        draw.arc(box, start=35, end=315, fill=color, width=stroke)
+        # Arrowhead at top-right of arc
+        arrow = [
+            (int(s * 0.82), int(s * 0.15)),
+            (int(s * 0.84), int(s * 0.40)),
+            (int(s * 0.58), int(s * 0.34)),
+        ]
+        draw.polygon(arrow, fill=color)
+    elif kind == "quit":
+        box = (int(s * 0.18), int(s * 0.20), int(s * 0.82), int(s * 0.84))
+        color = (239, 68, 68, 255)
+        draw.arc(box, start=-55, end=235, fill=color, width=stroke)
+        draw.line([(cx, int(s * 0.12)), (cx, int(s * 0.50))], fill=color, width=stroke)
+    else:
+        return None
+
+    return img.resize((target_size, target_size), Image.Resampling.LANCZOS)
+
+
+def _pil_image_to_hbitmap(pil_img: Any) -> Optional[int]:
+    """Convert a Pillow RGBA image to a 32-bit premultiplied BGRA Win32 HBITMAP."""
+    if sys.platform != "win32" or pil_img is None:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        rgba = pil_img.convert("RGBA")
+        width, height = rgba.size
+        raw_rgba = rgba.tobytes()
+
+        # Premultiply RGB by Alpha and swizzle RGBA -> BGRA for Win32 32-bpp HMENU alpha blending
+        buf = bytearray(len(raw_rgba))
+        for i in range(0, len(raw_rgba), 4):
+            r = raw_rgba[i]
+            g = raw_rgba[i + 1]
+            b = raw_rgba[i + 2]
+            a = raw_rgba[i + 3]
+            buf[i] = (b * a) // 255
+            buf[i + 1] = (g * a) // 255
+            buf[i + 2] = (r * a) // 255
+            buf[i + 3] = a
+
+        class BITMAPINFOHEADER(ctypes.Structure):
+            _fields_ = [
+                ("biSize", wintypes.DWORD),
+                ("biWidth", wintypes.LONG),
+                ("biHeight", wintypes.LONG),
+                ("biPlanes", wintypes.WORD),
+                ("biBitCount", wintypes.WORD),
+                ("biCompression", wintypes.DWORD),
+                ("biSizeImage", wintypes.DWORD),
+                ("biXPelsPerMeter", wintypes.LONG),
+                ("biYPelsPerMeter", wintypes.LONG),
+                ("biClrUsed", wintypes.DWORD),
+                ("biClrImportant", wintypes.DWORD),
+            ]
+
+        bmi = BITMAPINFOHEADER()
+        bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.biWidth = width
+        bmi.biHeight = -height  # top-down DIB
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        bmi.biCompression = 0  # BI_RGB
+
+        gdi32 = ctypes.windll.gdi32
+        gdi32.CreateDIBSection.argtypes = [
+            wintypes.HDC,
+            ctypes.POINTER(BITMAPINFOHEADER),
+            wintypes.UINT,
+            ctypes.POINTER(ctypes.c_void_p),
+            wintypes.HANDLE,
+            wintypes.DWORD,
+        ]
+        gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+
+        bits_ptr = ctypes.c_void_p()
+        hbitmap = gdi32.CreateDIBSection(None, ctypes.byref(bmi), 0, ctypes.byref(bits_ptr), None, 0)
+        if not hbitmap or not bits_ptr.value:
+            return None
+
+        src = (ctypes.c_ubyte * len(buf)).from_buffer(buf)
+        ctypes.memmove(bits_ptr.value, src, len(buf))
+        return int(hbitmap)
+    except Exception as e:
+        logger.debug("Failed to convert PIL image to Win32 HBITMAP: %s", e)
+        return None
+
+
+if HAS_PYSTRAY and pystray is not None:
+    class _ColoredMenuItem(pystray.MenuItem):
+        """pystray MenuItem carrying an optional full-color Win32 HBITMAP icon key."""
+
+        def __init__(self, *args, icon_key: Optional[Any] = None, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.icon_key = icon_key
+
+    class _ColoredWindowsIcon(pystray.Icon):
+        """pystray Icon subclass that attaches crisp HiDPI color HBITMAP icons and refreshes on right-click."""
+
+        def __init__(self, *args, **kwargs):
+            self._item_hbitmaps: list[int] = []
+            self._menu_icon_size = _get_windows_menu_icon_size()
+            super().__init__(*args, **kwargs)
+
+        def _free_item_hbitmaps(self) -> None:
+            if not self._item_hbitmaps:
+                return
+            try:
+                import ctypes
+
+                gdi32 = ctypes.windll.gdi32
+                for hbmp in self._item_hbitmaps:
+                    try:
+                        gdi32.DeleteObject(ctypes.c_void_p(hbmp))
+                    except Exception:
+                        pass
+            finally:
+                self._item_hbitmaps.clear()
+
+        def _update_menu(self):
+            self._free_item_hbitmaps()
+            super()._update_menu()
+
+        def _create_menu_item(self, descriptor, callbacks):
+            item = super()._create_menu_item(descriptor, callbacks)
+            icon_key_spec = getattr(descriptor, "icon_key", None)
+            if icon_key_spec is not None:
+                try:
+                    from pystray._util import win32
+
+                    key = icon_key_spec() if callable(icon_key_spec) else icon_key_spec
+                    if key:
+                        pil_img = _render_menu_icon(str(key), size=self._menu_icon_size)
+                        hbmp = _pil_image_to_hbitmap(pil_img)
+                        if hbmp:
+                            self._item_hbitmaps.append(hbmp)
+                            item.fMask |= win32.MIIM_BITMAP
+                            item.hbmpItem = hbmp
+                except Exception as e:
+                    logger.debug("Failed to attach Win32 color icon to menu item: %s", e)
+            return item
+
+        def _on_notify(self, wparam, lparam):
+            try:
+                from pystray._util import win32
+
+                if lparam == win32.WM_RBUTTONUP and self._menu_handle:
+                    self._update_menu()
+            except Exception:
+                pass
+            return super()._on_notify(wparam, lparam)
+
+        def _on_stop(self, wparam, lparam):
+            self._free_item_hbitmaps()
+            return super()._on_stop(wparam, lparam)
+
+
 class WindowsTrayManager:
     """Manages the Windows system tray icon and dynamic menus using pystray."""
 
@@ -737,24 +1034,33 @@ class WindowsTrayManager:
         return False, "Online (Idle)"
 
     def _get_status_label(self) -> str:
-        is_running, desc = self.get_activity_status()
-        bullet = "⚡" if is_running else "🟢"
-        return f"  {bullet} Status: {desc}"
+        _, desc = self.get_activity_status()
+        return f"Status: {desc}"
+
+    def _get_status_icon_key(self) -> str:
+        is_running, _ = self.get_activity_status()
+        return "status_active" if is_running else "status_idle"
 
     def _is_mesh_enabled(self) -> bool:
         mesh = self._get_mesh_service()
         return bool(mesh and getattr(mesh, "enabled", False))
 
+    def _get_mesh_icon_key(self) -> str:
+        mesh = self._get_mesh_service()
+        if mesh and getattr(mesh, "is_running", False):
+            return "mesh_online"
+        return "mesh_offline"
+
     def _get_mesh_label(self) -> str:
         mesh = self._get_mesh_service()
         if not mesh or not getattr(mesh, "enabled", False):
-            return "  🕸️ UziMesh: Disabled"
+            return "UziMesh: Disabled"
         if not getattr(mesh, "is_running", False):
-            return f"  🕸️ UziMesh: {mesh.node_name} (Offline)"
+            return f"UziMesh: {mesh.node_name} (Offline)"
         peers = mesh.get_peers()
         n = len(peers)
         peer_word = "peer" if n == 1 else "peers"
-        return f"  🕸️ UziMesh: {mesh.node_name} ({n} {peer_word})"
+        return f"UziMesh: {mesh.node_name} ({n} {peer_word})"
 
     def _is_autopilot_enabled(self) -> bool:
         if self.session_manager:
@@ -854,51 +1160,64 @@ class WindowsTrayManager:
 
     def _build_menu(self):
         return pystray.Menu(
-            pystray.MenuItem("🦀 UziClaw", None, enabled=False),
-            pystray.MenuItem(lambda item: self._get_status_label(), None, enabled=False),
-            pystray.MenuItem(
+            _ColoredMenuItem("UziClaw", None, enabled=False, icon_key="crab"),
+            _ColoredMenuItem(
+                lambda item: self._get_status_label(),
+                None,
+                enabled=False,
+                icon_key=self._get_status_icon_key,
+            ),
+            _ColoredMenuItem(
                 lambda item: self._get_mesh_label(),
                 None,
                 enabled=False,
                 visible=lambda item: self._is_mesh_enabled(),
+                icon_key=self._get_mesh_icon_key,
             ),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem(
-                "🛑 Interrupt Running Task",
+            _ColoredMenuItem(
+                "Interrupt Running Task",
                 lambda icon, item: self.interrupt_current_task(),
                 visible=lambda item: self.get_activity_status()[0],
+                icon_key="interrupt",
             ),
-            pystray.MenuItem(
-                "🆕 Start Fresh Conversation",
+            _ColoredMenuItem(
+                "Start Fresh Conversation",
                 lambda icon, item: self.reset_current_session(),
+                icon_key="fresh",
             ),
             pystray.MenuItem(
-                "🤖 Autopilot (Auto-Approve)",
+                "Autopilot (Auto-Approve)",
                 lambda icon, item: self.toggle_autopilot(),
                 checked=lambda item: self._is_autopilot_enabled(),
             ),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem(
-                "📋 View Live Logs",
+            _ColoredMenuItem(
+                "View Live Logs",
                 lambda icon, item: open_windows_logs(),
+                icon_key="logs",
             ),
-            pystray.MenuItem(
-                "🕸️ Check UziMesh Peers",
+            _ColoredMenuItem(
+                "Check UziMesh Peers",
                 lambda icon, item: open_windows_mesh_peers(),
                 visible=lambda item: self._is_mesh_enabled(),
+                icon_key="mesh_peers",
             ),
-            pystray.MenuItem(
-                "⚙️ Edit Configuration (.env)",
+            _ColoredMenuItem(
+                "Edit Configuration (.env)",
                 lambda icon, item: open_windows_config(),
+                icon_key="config",
             ),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem(
-                "🔄 Restart UziClaw",
+            _ColoredMenuItem(
+                "Restart UziClaw",
                 lambda icon, item: self.restart_app(),
+                icon_key="restart",
             ),
-            pystray.MenuItem(
-                "⏹️ Quit & Stop UziClaw",
+            _ColoredMenuItem(
+                "Quit & Stop UziClaw",
                 lambda icon, item: self.quit_app(),
+                icon_key="quit",
             ),
         )
 
@@ -911,13 +1230,15 @@ class WindowsTrayManager:
         if self._is_running:
             return True
 
+        _enable_windows_dpi_and_dark_theme()
+
         self._idle_image = generate_tray_icon(64, active=False)
         self._active_image = generate_tray_icon(64, active=True) or self._idle_image
         if not self._idle_image:
             return False
 
         try:
-            self._icon = pystray.Icon(
+            self._icon = _ColoredWindowsIcon(
                 name="UziClaw",
                 icon=self._idle_image,
                 title="UziClaw: Online",

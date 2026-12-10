@@ -80,6 +80,38 @@ class TestTrayComponent(unittest.TestCase):
             self.assertNotIn("Open Project Folder", joined)
             self.assertNotIn("Open Antigravity Brain", joined)
 
+    def test_windows_colored_menu_icons_and_hbitmap(self):
+        """Verify all menu icon kinds render cleanly in color RGBA and convert to Win32 HBITMAPs."""
+        from src.tray import _render_menu_icon, _pil_image_to_hbitmap
+
+        kinds = (
+            "crab",
+            "status_idle",
+            "status_active",
+            "mesh_online",
+            "mesh_offline",
+            "mesh_peers",
+            "interrupt",
+            "fresh",
+            "logs",
+            "config",
+            "restart",
+            "quit",
+        )
+        for kind in kinds:
+            img = _render_menu_icon(kind, size=24)
+            if img is not None:
+                self.assertEqual(img.size, (24, 24))
+                self.assertEqual(img.mode, "RGBA")
+                # Ensure icon has visible non-transparent pixels
+                alpha = img.getchannel("A")
+                self.assertGreater(alpha.getextrema()[1], 0, f"Icon {kind} should not be empty")
+                if sys.platform == "win32":
+                    hbmp = _pil_image_to_hbitmap(img)
+                    self.assertIsNotNone(hbmp, f"Failed to create HBITMAP for {kind}")
+                    import ctypes
+                    ctypes.windll.gdi32.DeleteObject(ctypes.c_void_p(hbmp))
+
 
 if __name__ == "__main__":
     unittest.main()
