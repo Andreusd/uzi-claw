@@ -71,7 +71,7 @@ class TestTrayComponent(unittest.TestCase):
             labels = [str(item.text) for item in menu.items if getattr(item, "text", None)]
             joined = "\n".join(labels)
             self.assertIn("Restart UziClaw", joined)
-            self.assertIn("Quit & Stop UziClaw", joined)
+            self.assertIn("Stop UziClaw", joined)
             self.assertIn("View Live Logs", joined)
             self.assertIn("Edit Configuration (.env)", joined)
             self.assertIn("Start Fresh Conversation", joined)

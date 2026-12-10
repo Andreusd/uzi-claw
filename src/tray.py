@@ -1215,7 +1215,7 @@ class WindowsTrayManager:
                 icon_key="restart",
             ),
             _ColoredMenuItem(
-                "Quit & Stop UziClaw",
+                "Stop UziClaw",
                 lambda icon, item: self.quit_app(),
                 icon_key="quit",
             ),
