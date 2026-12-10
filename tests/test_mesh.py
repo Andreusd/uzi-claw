@@ -518,3 +518,63 @@ def test_build_prompt_with_context_includes_mesh_hint(monkeypatch):
     assert "node 'fedora'" in res
     assert "desktop (Windows GPU PC)" in res
     assert "python -m src.mesh_helper ask" in res
+
+
+def test_mesh_telegram_notifications_do_not_truncate_and_chunk_long_messages(tmp_path: Path):
+    async def _scenario():
+        long_prompt = "Line 1: " + ("A" * 500) + "\nLine 2: END_OF_PROMPT"
+        long_response = "Start response: " + ("B" * 4200) + "\nEND_OF_RESPONSE"
+
+        sent_texts: list[str] = []
+        edited_texts: list[str] = []
+
+        sent_msg = MagicMock()
+        async def _fake_edit(text, **kwargs):
+            edited_texts.append(text)
+            return sent_msg
+        sent_msg.edit_text = AsyncMock(side_effect=_fake_edit)
+
+        fake_bot = MagicMock()
+        async def _fake_send(chat_id, text, **kwargs):
+            sent_texts.append(text)
+            return sent_msg
+        fake_bot.send_message = AsyncMock(side_effect=_fake_send)
+
+        svc = MeshService(
+            enabled=True,
+            node_name="yoga",
+            token="tok-notif",
+            bind_host="127.0.0.1",
+            port=0,
+            discovery_enabled=False,
+            allowed_subnets=["127.0.0.1/32"],
+            notify_telegram=True,
+            notify_chat_id=740821374,
+            peers_file=tmp_path / "none.json",
+            peers_cache_file=tmp_path / "cache.json",
+            runner_factory=lambda: FakeRunner(delay=0.01, response=long_response),
+        )
+        await svc.start(bot=fake_bot)
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                raw = json.dumps(
+                    {"from_node": "fedora", "prompt": long_prompt, "hop": 1, "wait_seconds": 5},
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                hdrs = build_hmac_headers("POST", "/v1/tasks", raw, "tok-notif")
+                hdrs["Content-Type"] = "application/json"
+                r = await client.post(f"http://127.0.0.1:{svc.port}/v1/tasks", headers=hdrs, content=raw)
+                assert r.status_code == 200
+
+            # Start notification contained the full prompt (no 220-char truncation)
+            assert any("END_OF_PROMPT" in t for t in sent_texts)
+
+            # Finish edit + overflow follow-up messages contain both full prompt and full response
+            finished_combined = "\n".join(edited_texts + sent_texts[1:])
+            assert "END_OF_PROMPT" in finished_combined
+            assert "END_OF_RESPONSE" in finished_combined
+            assert all(len(t) <= 4096 for t in sent_texts + edited_texts)
+        finally:
+            await svc.stop()
+
+    asyncio.run(_scenario())

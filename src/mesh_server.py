@@ -469,11 +469,120 @@ class _MeshDiscoveryProtocol(asyncio.DatagramProtocol):
 # Mesh Service
 # ---------------------------------------------------------------------------
 
-def _truncate_preview(text: str, limit: int = 240) -> str:
-    clean = " ".join((text or "").split())
-    if len(clean) <= limit:
-        return clean
-    return clean[: limit - 1] + "…"
+def _split_plain_for_html(text: str, max_escaped_len: int) -> list[str]:
+    """Split plain text into chunks whose html.escape() output stays within max_escaped_len."""
+    clean = (text or "").strip()
+    if not clean:
+        return [""]
+
+    limit = max(64, max_escaped_len)
+    if len(html.escape(clean)) <= limit:
+        return [clean]
+
+    chunks: list[str] = []
+    remaining = clean
+    while remaining:
+        if len(html.escape(remaining)) <= limit:
+            chunks.append(remaining)
+            break
+
+        # Find the largest prefix whose HTML-escaped length fits inside limit
+        lo, hi = 1, min(len(remaining), limit)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if len(html.escape(remaining[:mid])) <= limit:
+                lo = mid
+            else:
+                hi = mid - 1
+        cut = lo
+
+        # Prefer breaking on a newline or space if reasonably close to the end
+        nl = remaining.rfind("\n", 0, cut)
+        if nl >= cut // 2:
+            cut = nl + 1
+        else:
+            sp = remaining.rfind(" ", 0, cut)
+            if sp >= cut // 2:
+                cut = sp + 1
+
+        piece = remaining[:cut].rstrip()
+        if not piece:
+            piece = remaining[:lo]
+            cut = lo
+        chunks.append(piece)
+        remaining = remaining[cut:].lstrip("\n")
+
+    return chunks
+
+
+def _format_mesh_notification_chunks(
+    header_html: str,
+    sections: list[tuple[str, str, Optional[str]]],
+    footer_html: str = "",
+    max_len: int = 3900,
+) -> list[str]:
+    """
+    Build one or more Telegram HTML messages containing the complete sections without truncation.
+
+    Each section is (prefix_html, raw_text, wrap_tag) where wrap_tag is e.g. 'i' or None.
+    """
+    messages: list[str] = []
+    current = header_html
+
+    def _wrap(raw_chunk: str, tag: Optional[str]) -> str:
+        escaped = html.escape(raw_chunk)
+        return f"<{tag}>{escaped}</{tag}>" if tag else escaped
+
+    for prefix_html, raw_text, wrap_tag in sections:
+        clean_text = (raw_text or "").strip()
+        if not clean_text:
+            continue
+
+        tag_overhead = (len(wrap_tag) * 2 + 5) if wrap_tag else 0
+        full_block = f"{prefix_html}{_wrap(clean_text, wrap_tag)}"
+
+        if len(current) + 1 + len(full_block) <= max_len:
+            current = f"{current}\n{full_block}" if current else full_block
+            continue
+
+        # Split this section cleanly so nothing is truncated
+        first_budget = max_len - len(current) - 1 - len(prefix_html) - tag_overhead
+        if first_budget < 200 and current:
+            messages.append(current)
+            current = ""
+            first_budget = max_len - len(prefix_html) - tag_overhead
+
+        cont_budget = max_len - tag_overhead
+        # Take first slice sized for first_budget, then remaining slices sized for cont_budget
+        first_parts = _split_plain_for_html(clean_text, first_budget)
+        first_piece = first_parts[0]
+        block = f"{prefix_html}{_wrap(first_piece, wrap_tag)}"
+        current = f"{current}\n{block}" if current else block
+
+        rest_text = clean_text[len(first_piece):].lstrip("\n")
+        if rest_text:
+            messages.append(current)
+            current = ""
+            rest_parts = _split_plain_for_html(rest_text, cont_budget)
+            for idx, part in enumerate(rest_parts):
+                wrapped = _wrap(part, wrap_tag)
+                if idx < len(rest_parts) - 1:
+                    messages.append(wrapped)
+                else:
+                    current = wrapped
+
+    if footer_html:
+        if current and len(current) + 1 + len(footer_html) <= max_len:
+            current = f"{current}\n{footer_html}"
+        else:
+            if current:
+                messages.append(current)
+            current = footer_html
+
+    if current:
+        messages.append(current)
+
+    return messages or [header_html]
 
 
 class MeshService:
@@ -1046,25 +1155,33 @@ class MeshService:
         markup = InlineKeyboardMarkup([
             [InlineKeyboardButton(f"⏹️ Cancelar job {job.job_id}", callback_data=f"mesh_cancel_job:{job.job_id}")]
         ])
-        preview = html.escape(_truncate_preview(job.prompt, 220))
-        text = (
+        header = (
             f"🔗 <b>[UziMesh]</b> <code>{html.escape(job.from_node)}</code> → "
             f"<code>{html.escape(self.node_name)}</code> "
-            f"<i>(hop {job.hop}/{job.max_hops})</i>\n"
-            f"📝 <i>{preview}</i>\n"
-            f"⏳ Executando job <code>{html.escape(job.job_id)}</code>..."
+            f"<i>(hop {job.hop}/{job.max_hops})</i>"
+        )
+        footer = f"⏳ Executando job <code>{html.escape(job.job_id)}</code>..."
+        chunks = _format_mesh_notification_chunks(
+            header_html=header,
+            sections=[("📝 ", job.prompt, "i")],
+            footer_html=footer,
         )
         for cid in chat_ids:
             try:
-                msg = await safe_send(
-                    self._bot,
-                    chat_id=cid,
-                    text=text,
-                    reply_markup=markup,
-                    parse_mode="HTML",
-                )
-                if msg:
-                    job.telegram_messages.append(msg)
+                last_msg = None
+                for idx, chunk in enumerate(chunks):
+                    is_last = idx == len(chunks) - 1
+                    msg = await safe_send(
+                        self._bot,
+                        chat_id=cid,
+                        text=chunk,
+                        reply_markup=markup if is_last else None,
+                        parse_mode="HTML",
+                    )
+                    if msg:
+                        last_msg = msg
+                if last_msg:
+                    job.telegram_messages.append((cid, last_msg))
             except Exception as e:
                 logger.debug("Failed to send mesh start notification to chat %s: %s", cid, e)
 
@@ -1073,37 +1190,48 @@ class MeshService:
             return
 
         duration = (job.finished_at or time.time()) - job.created_at
-        prompt_preview = html.escape(_truncate_preview(job.prompt, 160))
 
         if job.status == "done":
-            resp_preview = html.escape(_truncate_preview(job.response or "(sem resposta)", 260))
-            text = (
+            header = (
                 f"✅ <b>[UziMesh]</b> <code>{html.escape(job.from_node)}</code> → "
                 f"<code>{html.escape(self.node_name)}</code> "
-                f"<i>(hop {job.hop}/{job.max_hops} • {duration:.1f}s)</i>\n"
-                f"📝 <i>{prompt_preview}</i>\n"
-                f"💬 {resp_preview}"
+                f"<i>(hop {job.hop}/{job.max_hops} • {duration:.1f}s)</i>"
             )
+            sections = [
+                ("📝 ", job.prompt, "i"),
+                ("💬 ", job.response or "(sem resposta)", None),
+            ]
         elif job.status == "cancelled":
-            text = (
+            header = (
                 f"⏹️ <b>[UziMesh]</b> <code>{html.escape(job.from_node)}</code> → "
                 f"<code>{html.escape(self.node_name)}</code> "
-                f"<i>(job {html.escape(job.job_id)} cancelado após {duration:.1f}s)</i>\n"
-                f"📝 <i>{prompt_preview}</i>"
+                f"<i>(job {html.escape(job.job_id)} cancelado após {duration:.1f}s)</i>"
             )
+            sections = [("📝 ", job.prompt, "i")]
         else:
-            err_preview = html.escape(_truncate_preview(job.error or "erro desconhecido", 200))
-            text = (
+            header = (
                 f"❌ <b>[UziMesh]</b> <code>{html.escape(job.from_node)}</code> → "
                 f"<code>{html.escape(self.node_name)}</code> "
-                f"<i>(erro após {duration:.1f}s)</i>\n"
-                f"📝 <i>{prompt_preview}</i>\n"
-                f"⚠️ {err_preview}"
+                f"<i>(erro após {duration:.1f}s)</i>"
             )
+            sections = [
+                ("📝 ", job.prompt, "i"),
+                ("⚠️ ", job.error or "erro desconhecido", None),
+            ]
 
-        for msg in job.telegram_messages:
+        chunks = _format_mesh_notification_chunks(header_html=header, sections=sections)
+
+        for entry in job.telegram_messages:
+            if isinstance(entry, tuple) and len(entry) == 2:
+                cid, msg = entry
+            else:
+                msg = entry
+                cid = getattr(msg, "chat_id", None)
             try:
-                await safe_edit(msg, text, parse_mode="HTML", reply_markup=None)
+                await safe_edit(msg, chunks[0], parse_mode="HTML", reply_markup=None)
+                if len(chunks) > 1 and self._bot and cid is not None:
+                    for extra_chunk in chunks[1:]:
+                        await safe_send(self._bot, chat_id=cid, text=extra_chunk, parse_mode="HTML")
             except Exception as e:
                 logger.debug("Failed to update mesh finish notification: %s", e)
 
