@@ -141,6 +141,7 @@ systemctl --user restart uziclaw.service
 | `/interrupt` | Interrupts the currently executing prompt or task (equivalent to pressing `Esc` in `agy` CLI or `Ctrl+C` in shell) |
 | `/cancel` | Cancels / stops the currently running agent task or terminal command |
 | `/device` | Checks host device stats: battery percentage, power drain, remaining time, CPU load, RAM, swap, disk, and uptime (aliases: `/battery`, `/stats`) |
+| `/mesh` | Shows UziMesh LAN status, auto-discovered/static peers, and active inter-agent jobs (alias: `/nodes`) |
 | `/status` | Shows session conversation ID, working directory, autopilot, terminal mode, and state |
 | `/terminal` | Toggles direct terminal mode: executes all commands straight in `bash` without LLM; send `/terminal` or `exit` to return |
 | `/usage` | Displays model quotas and limit remaining (equivalent to `agy /usage`) |

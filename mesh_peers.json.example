@@ -1,0 +1,17 @@
+{
+  "fedora": {
+    "url": "http://192.168.0.21:8765",
+    "os": "linux",
+    "desc": "Fedora Linux, HD externo, TV Samsung, qBittorrent"
+  },
+  "desktop": {
+    "url": "http://192.168.0.100:8765",
+    "os": "windows",
+    "desc": "Desktop Windows principal"
+  },
+  "yoga": {
+    "url": "http://192.168.0.101:8765",
+    "os": "windows",
+    "desc": "Notebook Lenovo Yoga Windows"
+  }
+}

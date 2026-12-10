@@ -5,6 +5,7 @@ __pycache__/
 *.log*
 media/
 authorized_users.txt
+mesh_peers.json
 data/
 *.db
 *.sqlite

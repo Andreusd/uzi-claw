@@ -16,6 +16,7 @@ from ..formatters import safe_reply, safe_send, safe_edit, format_usage_data, sp
 from ..antigravity_runner import get_usage
 from ..device_stats import format_device_stats
 from ..scheduler import scheduler_service
+from ..mesh_server import mesh_service, get_primary_lan_ip, build_hmac_headers
 from .forum_helper import (
     is_forum_general_chat,
     FORUM_TOPIC_ICONS,
@@ -53,6 +54,7 @@ BOT_COMMANDS = [
     BotCommand("schedules", "View & manage scheduled tasks (no LLM)"),
     BotCommand("schedule", "Directly create a scheduled task"),
     BotCommand("device", "Check device stats (battery, CPU, RAM, disk)"),
+    BotCommand("mesh", "Show LAN mesh peers & active remote jobs"),
     BotCommand("terminal", "Toggle direct terminal mode (no LLM)"),
     BotCommand("interrupt", "Interrupt current prompt (Esc in agy CLI)"),
     BotCommand("cancel", "Cancel currently running turn"),
@@ -91,6 +93,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• `/status` - Check current session, directory & settings\n"
         "• `/schedules` - View and manage scheduled tasks (no LLM)\n"
         "• `/device` - Device stats & battery level (or `/battery`)\n"
+        "• `/mesh` - View LAN mesh peers & remote agent jobs\n"
         "• `/terminal` - Toggle direct terminal mode (shell commands, no LLM)\n"
         "• `/interrupt` - Interrupt active prompt (Esc in agy CLI)\n"
         "• `/cancel` - Stop / cancel currently running turn\n"
@@ -840,3 +843,114 @@ async def cmd_shutdown(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             sys.exit(0)
 
     asyncio.create_task(_do_shutdown())
+
+
+@restricted
+async def cmd_mesh(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Show UziMesh LAN status, discovered/static peers, and active remote jobs."""
+    msg = update.effective_message
+    if not msg:
+        return
+
+    import httpx
+
+    if not mesh_service.enabled:
+        await safe_reply(
+            msg,
+            "🔗 **UziMesh (LAN)**\n\n"
+            "• **Status:** ⚪ Desativado (`MESH_ENABLED=false`)\n"
+            "Defina `MESH_ENABLED=true`, `MESH_NODE_NAME` e `MESH_TOKEN` no `.env` para ativar.",
+        )
+        return
+
+    if not mesh_service.is_running:
+        await safe_reply(
+            msg,
+            "🔗 **UziMesh (LAN)**\n\n"
+            f"• **Nó local:** `{mesh_service.node_name}`\n"
+            "• **Status:** 🔴 Não iniciado (verifique se `MESH_TOKEN` está definido no `.env` e consulte `bot.log`).",
+        )
+        return
+
+    # Broadcast a fresh probe so newly started LAN peers reply quickly
+    if mesh_service.discovery_enabled:
+        try:
+            mesh_service._broadcast_packet(mesh_service._build_probe_packet())
+            await asyncio.sleep(0.4)
+        except Exception:
+            pass
+
+    lan_ip = get_primary_lan_ip() or mesh_service.bind_host
+    peers = mesh_service.get_peers()
+    active_jobs = mesh_service.get_active_jobs()
+
+    async def _probe_peer(name: str, peer):
+        try:
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                r = await client.get(
+                    f"{peer.url.rstrip('/')}/v1/health",
+                    headers=build_hmac_headers("GET", "/v1/health", b"", mesh_service.token),
+                )
+                if r.status_code == 200:
+                    data = r.json()
+                    return name, peer, True, data
+                return name, peer, False, {"error": f"HTTP {r.status_code}"}
+        except Exception as e:
+            return name, peer, False, {"error": str(e)}
+
+    checked = await asyncio.gather(*(_probe_peer(n, p) for n, p in sorted(peers.items()))) if peers else []
+
+    lines = [
+        "🔗 **UziMesh (LAN)**\n",
+        f"• **Nó local:** `{mesh_service.node_name}` ({mesh_service.os_name})",
+        f"• **Endereço:** `http://{lan_ip}:{mesh_service.port}`",
+        f"• **Auto-descoberta UDP:** {'🟢 Ativa' if mesh_service.discovery_enabled else '⚪ Desativada'} (porta `{mesh_service.discovery_port}`)",
+        f"• **Jobs remotos ativos:** `{len(active_jobs)}`",
+    ]
+    if mesh_service.node_desc:
+        lines.append(f"• **Descrição:** {mesh_service.node_desc}")
+
+    lines.append("\n**Peers na LAN:**")
+    if not checked:
+        lines.append("• _Nenhum outro nó encontrado na rede local._")
+    else:
+        for name, peer, is_online, info in checked:
+            if is_online:
+                os_label = info.get("os") or peer.os or "?"
+                desc = info.get("desc") or peer.desc
+                jobs_n = info.get("active_jobs", 0)
+                line = f"• 🟢 `{name}` [{os_label}] (`{peer.url}`) — {jobs_n} job(s)"
+                if desc:
+                    line += f"\n   _{desc}_"
+            else:
+                os_label = peer.os or "?"
+                line = f"• ⚪ `{name}` [{os_label}] (`{peer.url}`) — offline"
+            lines.append(line)
+
+    if active_jobs:
+        lines.append("\n**Em execução agora:**")
+        for j in active_jobs:
+            lines.append(f"• `{j.job_id}` de `{j.from_node}` (hop {j.hop}/{j.max_hops})")
+
+    await safe_reply(msg, "\n".join(lines))
+
+
+@restricted
+async def handle_mesh_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle inline cancel button callbacks for running UziMesh jobs."""
+    query = update.callback_query
+    if not query or not query.data:
+        return
+
+    data = query.data
+    if not data.startswith("mesh_cancel_job:"):
+        return
+
+    job_id = data.split(":", 1)[1].strip()
+    result = await mesh_service.cancel_job(job_id)
+    if result is True:
+        await query.answer(f"⏹️ Cancelando job {job_id}...", show_alert=False)
+    elif result is False:
+        await query.answer(f"ℹ️ Job {job_id} já foi finalizado.", show_alert=False)
+    else:
+        await query.answer(f"❌ Job {job_id} não encontrado.", show_alert=False)

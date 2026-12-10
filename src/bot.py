@@ -35,6 +35,7 @@ from .scheduler import (
     compute_next_run,
     parse_relative_time,
 )
+from .mesh_server import mesh_service
 from .media_manager import cleanup_old_media, download_telegram_file_with_retry
 from .handlers import (
     get_session_from_update,
@@ -49,6 +50,8 @@ from .handlers import (
     handle_interrupt_callback,
     cmd_device,
     cmd_stats,
+    cmd_mesh,
+    handle_mesh_callback,
     cmd_cd,
     cmd_autopilot,
     cmd_mode,
@@ -98,6 +101,12 @@ async def post_init(app: Application) -> None:
         logger.error("Failed to start scheduler service: %s", e)
 
     try:
+        # Start UziMesh LAN HTTP server & auto-discovery if enabled
+        await mesh_service.start(app.bot)
+    except Exception as e:
+        logger.error("Failed to start UziMesh service: %s", e)
+
+    try:
         # Clear default/global commands so unauthorized users see no command menu
         await app.bot.delete_my_commands()
 
@@ -125,6 +134,10 @@ async def post_shutdown(app: Application) -> None:
         await scheduler_service.stop()
     except Exception as e:
         logger.error("Error stopping scheduler service in post_shutdown: %s", e)
+    try:
+        await mesh_service.stop()
+    except Exception as e:
+        logger.error("Error stopping UziMesh service in post_shutdown: %s", e)
 
 
 def create_application() -> Application:
@@ -184,6 +197,9 @@ def create_application() -> Application:
     app.add_handler(CommandHandler("device", cmd_device))
     app.add_handler(CommandHandler("stats", cmd_device))
     app.add_handler(CommandHandler("battery", cmd_device))
+    app.add_handler(CommandHandler("mesh", cmd_mesh))
+    app.add_handler(CommandHandler("nodes", cmd_mesh))
+    app.add_handler(CallbackQueryHandler(handle_mesh_callback, pattern=r"^mesh_cancel_job:"))
     app.add_handler(CommandHandler("terminal", cmd_terminal))
     app.add_handler(CommandHandler("interrupt", cmd_interrupt))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
@@ -240,6 +256,8 @@ __all__ = [
     "handle_interrupt_callback",
     "cmd_device",
     "cmd_stats",
+    "cmd_mesh",
+    "handle_mesh_callback",
     "cmd_cd",
     "cmd_autopilot",
     "cmd_mode",
@@ -267,6 +285,7 @@ __all__ = [
     "dispatch_media_tags",
     "schedule_store",
     "scheduler_service",
+    "mesh_service",
     "format_timestamp",
     "compute_next_run",
     "parse_relative_time",

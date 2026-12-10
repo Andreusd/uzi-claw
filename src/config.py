@@ -3,6 +3,7 @@
 from pathlib import Path
 import os
 import shutil
+import socket
 import sys
 from typing import Optional
 from dotenv import load_dotenv
@@ -78,4 +79,29 @@ try:
     FORUM_GROUP_ID: Optional[int] = int(_forum_id_str) if _forum_id_str else None
 except ValueError:
     FORUM_GROUP_ID = None
+
+# --- UziMesh (LAN Agent-to-Agent Communication) ---
+MESH_ENABLED = os.getenv("MESH_ENABLED", "false").lower() in ("true", "1", "yes")
+MESH_NODE_NAME = (os.getenv("MESH_NODE_NAME", "").strip() or socket.gethostname()).lower()
+MESH_NODE_DESC = os.getenv("MESH_NODE_DESC", "").strip()
+MESH_TOKEN = os.getenv("MESH_TOKEN", "").strip()
+MESH_BIND_HOST = os.getenv("MESH_BIND_HOST", "0.0.0.0").strip() or "0.0.0.0"
+MESH_PORT = int(os.getenv("MESH_PORT", "8765"))
+MESH_DISCOVERY_ENABLED = os.getenv("MESH_DISCOVERY_ENABLED", "true").lower() in ("true", "1", "yes")
+MESH_DISCOVERY_PORT = int(os.getenv("MESH_DISCOVERY_PORT", "8766"))
+MESH_DISCOVERY_INTERVAL = float(os.getenv("MESH_DISCOVERY_INTERVAL", "15"))
+_raw_mesh_subnets = os.getenv(
+    "MESH_ALLOWED_SUBNETS",
+    "127.0.0.1/32,::1/128,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12",
+)
+MESH_ALLOWED_SUBNETS: list[str] = [s.strip() for s in _raw_mesh_subnets.split(",") if s.strip()]
+MESH_MAX_HOPS = max(1, int(os.getenv("MESH_MAX_HOPS", "3")))
+MESH_NOTIFY_TELEGRAM = os.getenv("MESH_NOTIFY_TELEGRAM", "true").lower() in ("true", "1", "yes")
+_mesh_notify_chat_str = os.getenv("MESH_NOTIFY_CHAT_ID", "").strip()
+try:
+    MESH_NOTIFY_CHAT_ID: Optional[int] = int(_mesh_notify_chat_str) if _mesh_notify_chat_str else None
+except ValueError:
+    MESH_NOTIFY_CHAT_ID = None
+MESH_PEERS_FILE = PROJECT_ROOT / "mesh_peers.json"
+MESH_PEERS_CACHE_FILE = PROJECT_ROOT / "data" / "mesh_peers_cache.json"
 

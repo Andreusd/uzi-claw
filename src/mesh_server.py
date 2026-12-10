@@ -1,0 +1,1043 @@
+"""UziMesh LAN HTTP server, HMAC-signed UDP auto-discovery, and async job runner."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import html
+import ipaddress
+import json
+import logging
+import os
+import platform
+import secrets
+import socket
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from aiohttp import web
+
+from .antigravity_runner import AntigravityRunner
+from .auth import load_authorized_users
+from .config import (
+    AUTOPILOT_DEFAULT,
+    DEFAULT_EFFORT,
+    DEFAULT_MODE,
+    DEFAULT_MODEL,
+    DEFAULT_WORKSPACE,
+    FORUM_GROUP_ID,
+    MESH_ALLOWED_SUBNETS,
+    MESH_BIND_HOST,
+    MESH_DISCOVERY_ENABLED,
+    MESH_DISCOVERY_INTERVAL,
+    MESH_DISCOVERY_PORT,
+    MESH_ENABLED,
+    MESH_MAX_HOPS,
+    MESH_NODE_DESC,
+    MESH_NODE_NAME,
+    MESH_NOTIFY_CHAT_ID,
+    MESH_NOTIFY_TELEGRAM,
+    MESH_PEERS_CACHE_FILE,
+    MESH_PEERS_FILE,
+    MESH_PORT,
+    MESH_TOKEN,
+)
+from .formatters import safe_edit, safe_send
+
+logger = logging.getLogger(__name__)
+
+NetworkType = ipaddress.IPv4Network | ipaddress.IPv6Network
+DISCOVERY_VERSION = 1
+MAX_STORED_JOBS = 100
+
+
+# ---------------------------------------------------------------------------
+# Security & Discovery Signing Helpers
+# ---------------------------------------------------------------------------
+
+def parse_allowed_subnets(subnets: list[str]) -> list[NetworkType]:
+    """Parse CIDR strings into ip_network objects, ignoring invalid entries."""
+    parsed: list[NetworkType] = []
+    for raw in subnets:
+        entry = (raw or "").strip()
+        if not entry:
+            continue
+        try:
+            parsed.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError:
+            logger.warning("Ignoring invalid MESH_ALLOWED_SUBNETS entry: %r", entry)
+    return parsed
+
+
+def is_ip_allowed(remote_ip: Optional[str], allowed_networks: list[NetworkType]) -> bool:
+    """Return True if remote_ip falls inside at least one allowed subnet."""
+    if not remote_ip or not allowed_networks:
+        return False
+    try:
+        addr = ipaddress.ip_address(remote_ip.split("%", 1)[0])
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+            addr = addr.ipv4_mapped
+    except ValueError:
+        return False
+    return any(addr in net for net in allowed_networks)
+
+
+def build_hmac_headers(
+    method: str,
+    path_qs: str,
+    body: bytes = b"",
+    token: str = "",
+    timestamp: Optional[int] = None,
+    nonce: Optional[str] = None,
+) -> dict[str, str]:
+    """Build per-request HMAC-SHA256 auth headers so MESH_TOKEN never travels over the network."""
+    ts = str(int(time.time()) if timestamp is None else int(timestamp))
+    nc = nonce if nonce is not None else secrets.token_hex(8)
+    body_hash = hashlib.sha256(body).hexdigest()
+    canonical = f"{method.upper()}\n{path_qs}\n{ts}\n{nc}\n{body_hash}".encode("utf-8")
+    sig = hmac.new(token.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+    return {
+        "X-Mesh-Timestamp": ts,
+        "X-Mesh-Nonce": nc,
+        "X-Mesh-Signature": sig,
+    }
+
+
+def verify_hmac_headers(
+    method: str,
+    path_qs: str,
+    body: bytes,
+    headers: Any,
+    expected_token: str,
+    max_clock_skew: float = 60.0,
+    seen_nonces: Optional[dict[str, float]] = None,
+) -> bool:
+    """Verify per-request HMAC-SHA256 signature, timestamp window, and nonce replay protection."""
+    if not expected_token or not headers:
+        return False
+
+    ts_raw = headers.get("X-Mesh-Timestamp")
+    nonce = headers.get("X-Mesh-Nonce")
+    supplied_sig = headers.get("X-Mesh-Signature")
+    if not ts_raw or not nonce or not supplied_sig:
+        return False
+    if not (8 <= len(nonce) <= 64):
+        return False
+
+    try:
+        ts_val = float(ts_raw)
+    except (TypeError, ValueError):
+        return False
+
+    now = time.time()
+    if abs(now - ts_val) > max_clock_skew:
+        return False
+
+    body_hash = hashlib.sha256(body).hexdigest()
+    canonical = f"{method.upper()}\n{path_qs}\n{ts_raw}\n{nonce}\n{body_hash}".encode("utf-8")
+    expected_sig = hmac.new(expected_token.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(supplied_sig, expected_sig):
+        return False
+
+    if seen_nonces is not None:
+        # Prune expired nonces
+        expired = [k for k, seen_at in seen_nonces.items() if now - seen_at > max_clock_skew * 2]
+        for k in expired:
+            seen_nonces.pop(k, None)
+        if nonce in seen_nonces:
+            return False
+        seen_nonces[nonce] = now
+
+    return True
+
+
+def sign_discovery_payload(payload: dict[str, Any], token: str) -> bytes:
+    """Serialize and HMAC-SHA256 sign a UDP discovery packet (token is never transmitted)."""
+    body = dict(payload)
+    body.setdefault("v", DISCOVERY_VERSION)
+    body.setdefault("ts", int(time.time()))
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    sig = hmac.new(token.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+    envelope = {"payload": body, "sig": sig}
+    return json.dumps(envelope, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def verify_discovery_payload(
+    raw: bytes,
+    token: str,
+    max_clock_skew: float = 60.0,
+) -> Optional[dict[str, Any]]:
+    """Verify HMAC signature and timestamp window of a received UDP discovery packet."""
+    if not token or not raw or len(raw) > 4096:
+        return None
+    try:
+        envelope = json.loads(raw.decode("utf-8"))
+        if not isinstance(envelope, dict):
+            return None
+        payload = envelope.get("payload")
+        sig = envelope.get("sig")
+        if not isinstance(payload, dict) or not isinstance(sig, str):
+            return None
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        expected_sig = hmac.new(token.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, expected_sig):
+            return None
+        ts = payload.get("ts")
+        if not isinstance(ts, (int, float)):
+            return None
+        if abs(time.time() - float(ts)) > max_clock_skew:
+            return None
+        return payload
+    except Exception:
+        return None
+
+
+def get_primary_lan_ip() -> Optional[str]:
+    """Best-effort detection of this machine's primary LAN IPv4 address without sending traffic."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("10.255.255.255", 1))
+        ip = sock.getsockname()[0]
+        if ip and not ip.startswith("127."):
+            return ip
+    except Exception:
+        pass
+    finally:
+        sock.close()
+    return None
+
+
+def get_lan_broadcast_targets() -> list[str]:
+    """Return UDP broadcast targets (global + primary /24 subnet broadcast for Windows compatibility)."""
+    targets = ["255.255.255.255"]
+    lan_ip = get_primary_lan_ip()
+    if lan_ip:
+        try:
+            net = ipaddress.IPv4Network(f"{lan_ip}/24", strict=False)
+            bcast = str(net.broadcast_address)
+            if bcast not in targets:
+                targets.append(bcast)
+        except ValueError:
+            pass
+    return targets
+
+
+# ---------------------------------------------------------------------------
+# Data Models
+# ---------------------------------------------------------------------------
+
+@dataclass
+class PeerInfo:
+    name: str
+    url: str
+    os: str = ""
+    desc: str = ""
+    source: str = "discovered"  # "discovered" | "static"
+    last_seen: float = 0.0
+    ip: Optional[str] = None
+    port: int = 8765
+
+    def to_dict(self) -> dict[str, Any]:
+        age = round(max(0.0, time.time() - self.last_seen), 1) if self.last_seen else None
+        return {
+            "name": self.name,
+            "url": self.url,
+            "os": self.os,
+            "desc": self.desc,
+            "source": self.source,
+            "last_seen": self.last_seen,
+            "online_age_seconds": age,
+            "ip": self.ip,
+            "port": self.port,
+        }
+
+
+@dataclass
+class MeshJob:
+    job_id: str
+    from_node: str
+    prompt: str
+    hop: int
+    max_hops: int
+    cwd: Optional[str] = None
+    conversation_id: Optional[str] = None
+    status: str = "running"  # "running" | "done" | "error" | "cancelled"
+    response: str = ""
+    error: Optional[str] = None
+    created_at: float = field(default_factory=time.time)
+    finished_at: Optional[float] = None
+    runner: Optional[AntigravityRunner] = field(default=None, repr=False)
+    task: Optional[asyncio.Task] = field(default=None, repr=False)
+    done_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    telegram_messages: list[Any] = field(default_factory=list, repr=False)
+
+    def to_dict(self, node_name: str) -> dict[str, Any]:
+        return {
+            "job_id": self.job_id,
+            "node": node_name,
+            "from_node": self.from_node,
+            "status": self.status,
+            "hop": self.hop,
+            "max_hops": self.max_hops,
+            "conversation_id": self.conversation_id,
+            "response": self.response,
+            "error": self.error,
+            "created_at": self.created_at,
+            "finished_at": self.finished_at,
+        }
+
+
+def load_static_peers(peers_file: Path = MESH_PEERS_FILE) -> dict[str, PeerInfo]:
+    """Load optional static peer definitions from mesh_peers.json."""
+    if not peers_file.exists():
+        return {}
+    try:
+        raw = json.loads(peers_file.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {}
+        peers: dict[str, PeerInfo] = {}
+        for name, info in raw.items():
+            if not isinstance(info, dict):
+                continue
+            url = str(info.get("url", "")).strip().rstrip("/")
+            if not url:
+                continue
+            norm = str(name).strip().lower()
+            if not norm:
+                continue
+            peers[norm] = PeerInfo(
+                name=norm,
+                url=url,
+                os=str(info.get("os", "")).strip(),
+                desc=str(info.get("desc", "")).strip(),
+                source="static",
+                last_seen=0.0,
+            )
+        return peers
+    except Exception as e:
+        logger.warning("Failed to load static mesh peers from %s: %s", peers_file, e)
+        return {}
+
+
+# ---------------------------------------------------------------------------
+# UDP Auto-Discovery Protocol
+# ---------------------------------------------------------------------------
+
+class _MeshDiscoveryProtocol(asyncio.DatagramProtocol):
+    def __init__(self, service: "MeshService"):
+        self.service = service
+        self.transport: Optional[asyncio.DatagramTransport] = None
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self.transport = transport  # type: ignore[assignment]
+
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        sender_ip, sender_port = addr[0], addr[1]
+        self.service.handle_discovery_datagram(data, sender_ip, sender_port, self.transport)
+
+    def error_received(self, exc: Exception) -> None:
+        logger.debug("Mesh UDP discovery error: %s", exc)
+
+
+# ---------------------------------------------------------------------------
+# Mesh Service
+# ---------------------------------------------------------------------------
+
+def _truncate_preview(text: str, limit: int = 240) -> str:
+    clean = " ".join((text or "").split())
+    if len(clean) <= limit:
+        return clean
+    return clean[: limit - 1] + "…"
+
+
+class MeshService:
+    """Manages UziMesh HTTP API, LAN UDP auto-discovery, and isolated remote agent tasks."""
+
+    def __init__(
+        self,
+        enabled: Optional[bool] = None,
+        node_name: Optional[str] = None,
+        node_desc: Optional[str] = None,
+        token: Optional[str] = None,
+        bind_host: Optional[str] = None,
+        port: Optional[int] = None,
+        discovery_enabled: Optional[bool] = None,
+        discovery_port: Optional[int] = None,
+        discovery_interval: Optional[float] = None,
+        allowed_subnets: Optional[list[str]] = None,
+        max_hops: Optional[int] = None,
+        notify_telegram: Optional[bool] = None,
+        notify_chat_id: Optional[int] = None,
+        peers_file: Optional[Path] = None,
+        peers_cache_file: Optional[Path] = None,
+        runner_factory: Optional[Callable[[], AntigravityRunner]] = None,
+    ):
+        self.enabled = MESH_ENABLED if enabled is None else enabled
+        self.node_name = (MESH_NODE_NAME if node_name is None else node_name).strip().lower()
+        self.node_desc = MESH_NODE_DESC if node_desc is None else node_desc
+        self.token = MESH_TOKEN if token is None else token
+        self.bind_host = MESH_BIND_HOST if bind_host is None else bind_host
+        self.port = MESH_PORT if port is None else port
+        self.discovery_enabled = MESH_DISCOVERY_ENABLED if discovery_enabled is None else discovery_enabled
+        self.discovery_port = MESH_DISCOVERY_PORT if discovery_port is None else discovery_port
+        self.discovery_interval = MESH_DISCOVERY_INTERVAL if discovery_interval is None else discovery_interval
+        self.allowed_networks = parse_allowed_subnets(
+            MESH_ALLOWED_SUBNETS if allowed_subnets is None else allowed_subnets
+        )
+        self.max_hops = max(1, MESH_MAX_HOPS if max_hops is None else max_hops)
+        self.notify_telegram = MESH_NOTIFY_TELEGRAM if notify_telegram is None else notify_telegram
+        self.notify_chat_id = MESH_NOTIFY_CHAT_ID if notify_chat_id is None else notify_chat_id
+        self.peers_file = MESH_PEERS_FILE if peers_file is None else peers_file
+        self.peers_cache_file = MESH_PEERS_CACHE_FILE if peers_cache_file is None else peers_cache_file
+        self.runner_factory = runner_factory or AntigravityRunner
+
+        self.os_name = platform.system().lower()
+        self._bot: Any = None
+        self._app: Optional[web.Application] = None
+        self._runner: Optional[web.AppRunner] = None
+        self._site: Optional[web.TCPSite] = None
+        self._discovery_transport: Optional[asyncio.DatagramTransport] = None
+        self._beacon_task: Optional[asyncio.Task] = None
+        self._started_at: float = 0.0
+        self._running: bool = False
+
+        self._discovered_peers: dict[str, PeerInfo] = {}
+        self._jobs: dict[str, MeshJob] = {}
+        self._seen_nonces: dict[str, float] = {}
+
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
+    @property
+    def peer_ttl(self) -> float:
+        return max(45.0, self.discovery_interval * 3.5)
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    async def start(self, bot: Any = None) -> bool:
+        """Start the aiohttp server and optional UDP LAN auto-discovery."""
+        if not self.enabled:
+            logger.info("UziMesh is disabled (MESH_ENABLED=false).")
+            return False
+
+        if not self.token:
+            logger.warning("UziMesh enabled but MESH_TOKEN is empty — refusing to start for security.")
+            return False
+
+        if self._running:
+            return True
+
+        self._bot = bot
+        self._started_at = time.time()
+
+        app = web.Application(middlewares=[self._security_middleware])
+        app.router.add_get("/v1/health", self._handle_health)
+        app.router.add_get("/v1/peers", self._handle_peers)
+        app.router.add_get("/v1/tasks", self._handle_list_tasks)
+        app.router.add_post("/v1/tasks", self._handle_create_task)
+        app.router.add_get("/v1/tasks/{job_id}", self._handle_get_task)
+        app.router.add_post("/v1/tasks/{job_id}/cancel", self._handle_cancel_task)
+
+        runner = web.AppRunner(app, access_log=None)
+        await runner.setup()
+        site = web.TCPSite(runner, host=self.bind_host, port=self.port)
+        await site.start()
+
+        # If port=0 was passed (e.g. in tests), capture the actual ephemeral port
+        if self.port == 0 and site._server and site._server.sockets:
+            self.port = site._server.sockets[0].getsockname()[1]
+
+        self._app = app
+        self._runner = runner
+        self._site = site
+        self._running = True
+
+        logger.info(
+            "UziMesh HTTP server started: node=%s bind=%s:%d subnets=%d",
+            self.node_name,
+            self.bind_host,
+            self.port,
+            len(self.allowed_networks),
+        )
+
+        if self.discovery_enabled:
+            await self._start_discovery()
+
+        self._write_peers_cache()
+        return True
+
+    async def stop(self) -> None:
+        """Gracefully stop UDP discovery, cancel active jobs, and shut down HTTP server."""
+        self._running = False
+
+        if self._beacon_task and not self._beacon_task.done():
+            self._beacon_task.cancel()
+            try:
+                await self._beacon_task
+            except asyncio.CancelledError:
+                pass
+        self._beacon_task = None
+
+        if self._discovery_transport:
+            try:
+                self._discovery_transport.close()
+            except Exception:
+                pass
+            self._discovery_transport = None
+
+        # Cancel any running mesh jobs
+        for job in list(self._jobs.values()):
+            if job.status == "running":
+                await self.cancel_job(job.job_id)
+
+        if self._runner:
+            try:
+                await self._runner.cleanup()
+            except Exception as e:
+                logger.debug("Error cleaning up UziMesh runner: %s", e)
+        self._runner = None
+        self._site = None
+        self._app = None
+        logger.info("UziMesh stopped.")
+
+    # ------------------------------------------------------------------
+    # LAN UDP Discovery
+    # ------------------------------------------------------------------
+
+    async def _start_discovery(self) -> None:
+        loop = asyncio.get_running_loop()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except OSError:
+                pass
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        try:
+            sock.bind(("", self.discovery_port))
+        except OSError as e:
+            sock.close()
+            logger.warning(
+                "UziMesh UDP discovery could not bind port %d (%s); continuing with static peers only.",
+                self.discovery_port,
+                e,
+            )
+            return
+
+        try:
+            transport, _ = await loop.create_datagram_endpoint(
+                lambda: _MeshDiscoveryProtocol(self),
+                sock=sock,
+            )
+            self._discovery_transport = transport  # type: ignore[assignment]
+            self._beacon_task = asyncio.create_task(self._beacon_loop())
+            logger.info("UziMesh UDP LAN discovery listening on port %d", self.discovery_port)
+        except Exception as e:
+            sock.close()
+            logger.warning("Failed to initialize UziMesh UDP discovery: %s", e)
+
+    def _build_announce_packet(self) -> bytes:
+        return sign_discovery_payload(
+            {
+                "type": "announce",
+                "node": self.node_name,
+                "port": self.port,
+                "os": self.os_name,
+                "desc": self.node_desc,
+            },
+            self.token,
+        )
+
+    def _build_probe_packet(self) -> bytes:
+        return sign_discovery_payload(
+            {
+                "type": "probe",
+                "node": self.node_name,
+            },
+            self.token,
+        )
+
+    def _broadcast_packet(self, packet: bytes) -> None:
+        if not self._discovery_transport or self._discovery_transport.is_closing():
+            return
+        for target in get_lan_broadcast_targets():
+            try:
+                self._discovery_transport.sendto(packet, (target, self.discovery_port))
+            except OSError as e:
+                logger.debug("UDP broadcast to %s:%d failed: %s", target, self.discovery_port, e)
+
+    async def _beacon_loop(self) -> None:
+        # Send immediate probe + announce on startup so peers appear right away
+        self._broadcast_packet(self._build_probe_packet())
+        self._broadcast_packet(self._build_announce_packet())
+        while self._running:
+            try:
+                await asyncio.sleep(self.discovery_interval)
+                if not self._running:
+                    break
+                self._prune_stale_peers()
+                self._broadcast_packet(self._build_announce_packet())
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.debug("UziMesh beacon loop error: %s", e)
+
+    def handle_discovery_datagram(
+        self,
+        data: bytes,
+        sender_ip: str,
+        sender_port: int,
+        transport: Optional[asyncio.DatagramTransport],
+    ) -> None:
+        if not is_ip_allowed(sender_ip, self.allowed_networks):
+            return
+
+        payload = verify_discovery_payload(data, self.token)
+        if not payload:
+            return
+
+        msg_type = payload.get("type")
+        peer_node = str(payload.get("node", "")).strip().lower()
+        if not peer_node or peer_node == self.node_name:
+            return
+
+        if msg_type == "probe":
+            if transport and not transport.is_closing():
+                try:
+                    transport.sendto(self._build_announce_packet(), (sender_ip, sender_port))
+                except OSError:
+                    pass
+            return
+
+        if msg_type == "announce":
+            raw_port = payload.get("port", 8765)
+            try:
+                peer_port = int(raw_port)
+            except (TypeError, ValueError):
+                return
+            if not (1 <= peer_port <= 65535):
+                return
+
+            prev = self._discovered_peers.get(peer_node)
+            new_url = f"http://{sender_ip}:{peer_port}"
+            changed = prev is None or prev.url != new_url or prev.desc != str(payload.get("desc", ""))
+            self._discovered_peers[peer_node] = PeerInfo(
+                name=peer_node,
+                url=new_url,
+                os=str(payload.get("os", "")).strip(),
+                desc=str(payload.get("desc", "")).strip(),
+                source="discovered",
+                last_seen=time.time(),
+                ip=sender_ip,
+                port=peer_port,
+            )
+            if changed:
+                logger.info("UziMesh discovered peer '%s' at %s", peer_node, new_url)
+                self._write_peers_cache()
+
+    def _prune_stale_peers(self) -> bool:
+        now = time.time()
+        ttl = self.peer_ttl
+        removed = False
+        for name in list(self._discovered_peers.keys()):
+            if now - self._discovered_peers[name].last_seen > ttl:
+                logger.info("UziMesh peer '%s' expired from LAN discovery cache.", name)
+                del self._discovered_peers[name]
+                removed = True
+        if removed:
+            self._write_peers_cache()
+        return removed
+
+    def get_peers(self) -> dict[str, PeerInfo]:
+        """Return merged view of discovered + static peers (excluding self)."""
+        self._prune_stale_peers()
+        merged: dict[str, PeerInfo] = {}
+        for name, p in self._discovered_peers.items():
+            if name != self.node_name:
+                merged[name] = p
+
+        static_peers = load_static_peers(self.peers_file)
+        for name, sp in static_peers.items():
+            if name == self.node_name:
+                continue
+            if name in merged:
+                # Keep live last_seen & discovered os/desc if static didn't provide them
+                live = merged[name]
+                merged[name] = PeerInfo(
+                    name=name,
+                    url=sp.url or live.url,
+                    os=sp.os or live.os,
+                    desc=sp.desc or live.desc,
+                    source="static+discovered",
+                    last_seen=live.last_seen,
+                    ip=live.ip,
+                    port=live.port,
+                )
+            else:
+                merged[name] = sp
+        return merged
+
+    def _write_peers_cache(self) -> None:
+        """Persist current peer map to disk so short-lived CLI helpers can read it."""
+        try:
+            self.peers_cache_file.parent.mkdir(parents=True, exist_ok=True)
+            data = {
+                "node": self.node_name,
+                "updated_at": time.time(),
+                "peers": {name: p.to_dict() for name, p in self.get_peers().items()},
+            }
+            tmp_path = self.peers_cache_file.with_suffix(".tmp")
+            tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_path, self.peers_cache_file)
+        except Exception as e:
+            logger.debug("Failed to write mesh peers cache: %s", e)
+
+    # ------------------------------------------------------------------
+    # HTTP Middleware & Endpoints
+    # ------------------------------------------------------------------
+
+    @web.middleware
+    async def _security_middleware(self, request: web.Request, handler):
+        if not is_ip_allowed(request.remote, self.allowed_networks):
+            logger.warning("UziMesh rejected request from disallowed IP: %s", request.remote)
+            return web.json_response({"error": "forbidden_ip"}, status=403)
+
+        body = await request.read()
+        if not verify_hmac_headers(
+            method=request.method,
+            path_qs=request.rel_url.raw_path_qs,
+            body=body,
+            headers=request.headers,
+            expected_token=self.token,
+            seen_nonces=self._seen_nonces,
+        ):
+            logger.warning("UziMesh rejected unauthorized/invalid HMAC request from %s", request.remote)
+            return web.json_response({"error": "unauthorized"}, status=401)
+
+        return await handler(request)
+
+    async def _handle_health(self, request: web.Request) -> web.Response:
+        active = sum(1 for j in self._jobs.values() if j.status == "running")
+        return web.json_response({
+            "status": "ok",
+            "node": self.node_name,
+            "os": self.os_name,
+            "desc": self.node_desc,
+            "port": self.port,
+            "uptime_seconds": round(max(0.0, time.time() - self._started_at), 1),
+            "active_jobs": active,
+            "max_hops": self.max_hops,
+        })
+
+    async def _handle_peers(self, request: web.Request) -> web.Response:
+        peers = self.get_peers()
+        return web.json_response({
+            "node": self.node_name,
+            "peers": {name: p.to_dict() for name, p in peers.items()},
+        })
+
+    async def _handle_list_tasks(self, request: web.Request) -> web.Response:
+        jobs_sorted = sorted(self._jobs.values(), key=lambda j: j.created_at, reverse=True)
+        return web.json_response({
+            "node": self.node_name,
+            "tasks": [j.to_dict(self.node_name) for j in jobs_sorted[:30]],
+        })
+
+    async def _handle_create_task(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "invalid_json"}, status=400)
+
+        if not isinstance(body, dict):
+            return web.json_response({"error": "invalid_body"}, status=400)
+
+        prompt = str(body.get("prompt", "")).strip()
+        if not prompt:
+            return web.json_response({"error": "prompt_required"}, status=400)
+
+        from_node = str(body.get("from_node", "unknown")).strip().lower() or "unknown"
+
+        try:
+            hop = int(body.get("hop", 1))
+        except (TypeError, ValueError):
+            hop = 1
+        if hop < 1:
+            hop = 1
+
+        try:
+            req_max_hops = int(body.get("max_hops", self.max_hops))
+        except (TypeError, ValueError):
+            req_max_hops = self.max_hops
+        effective_max_hops = max(1, min(req_max_hops, self.max_hops))
+
+        if hop > effective_max_hops:
+            logger.warning(
+                "UziMesh loop protection triggered: from=%s hop=%d > max_hops=%d",
+                from_node,
+                hop,
+                effective_max_hops,
+            )
+            return web.json_response(
+                {
+                    "error": "hop_limit_exceeded",
+                    "message": f"Loop protection: hop {hop} exceeds max_hops {effective_max_hops}.",
+                },
+                status=400,
+            )
+
+        cwd = body.get("cwd")
+        cwd_str = str(cwd).strip() if cwd else None
+        conversation_id = body.get("conversation_id")
+        conv_str = str(conversation_id).strip() if conversation_id else None
+
+        try:
+            wait_seconds = float(body.get("wait_seconds", 0))
+        except (TypeError, ValueError):
+            wait_seconds = 0.0
+        wait_seconds = max(0.0, min(wait_seconds, 30.0))
+
+        job_id = uuid.uuid4().hex[:8]
+        job = MeshJob(
+            job_id=job_id,
+            from_node=from_node,
+            prompt=prompt,
+            hop=hop,
+            max_hops=effective_max_hops,
+            cwd=cwd_str,
+            conversation_id=conv_str,
+        )
+        self._jobs[job_id] = job
+        self._prune_old_jobs()
+
+        job.task = asyncio.create_task(self._execute_job(job))
+
+        if wait_seconds > 0:
+            try:
+                await asyncio.wait_for(job.done_event.wait(), timeout=wait_seconds)
+            except asyncio.TimeoutError:
+                pass
+
+        status_code = 200 if job.done_event.is_set() else 202
+        return web.json_response(job.to_dict(self.node_name), status=status_code)
+
+    async def _handle_get_task(self, request: web.Request) -> web.Response:
+        job_id = request.match_info.get("job_id", "").strip()
+        job = self._jobs.get(job_id)
+        if not job:
+            return web.json_response({"error": "not_found"}, status=404)
+        return web.json_response(job.to_dict(self.node_name))
+
+    async def _handle_cancel_task(self, request: web.Request) -> web.Response:
+        job_id = request.match_info.get("job_id", "").strip()
+        cancelled = await self.cancel_job(job_id)
+        if cancelled is None:
+            return web.json_response({"error": "not_found"}, status=404)
+        job = self._jobs[job_id]
+        return web.json_response({
+            "cancelled": cancelled,
+            "job": job.to_dict(self.node_name),
+        })
+
+    # ------------------------------------------------------------------
+    # Job Execution & Telegram Notification
+    # ------------------------------------------------------------------
+
+    def _prune_old_jobs(self) -> None:
+        if len(self._jobs) <= MAX_STORED_JOBS:
+            return
+        finished = sorted(
+            (j for j in self._jobs.values() if j.status != "running"),
+            key=lambda j: j.finished_at or j.created_at,
+        )
+        excess = len(self._jobs) - MAX_STORED_JOBS
+        for job in finished[:excess]:
+            self._jobs.pop(job.job_id, None)
+
+    def _build_mesh_prompt(self, job: MeshJob) -> str:
+        if job.hop >= job.max_hops:
+            delegation_rule = (
+                "HOP LIMIT REACHED: Do NOT delegate or call mesh_helper to contact other nodes. "
+                "Answer directly using only your local tools."
+            )
+        else:
+            delegation_rule = (
+                f"Only delegate to another peer if strictly necessary, and if you do, pass "
+                f"'--hop {job.hop + 1} --max-hops {job.max_hops}' to 'python -m src.mesh_helper ask'."
+            )
+
+        prefix = (
+            f"[UziMesh Inter-Agent Request: You are UziClaw on node '{self.node_name}' ({self.os_name}). "
+            f"This request was sent by peer agent '{job.from_node}' (job {job.job_id}, hop {job.hop}/{job.max_hops}). "
+            f"Provide a clear, factual, concise response directly answering the peer agent's request. "
+            f"Do NOT send thank-you or conversational bounce-back messages. {delegation_rule}]\n\n"
+        )
+        return f"{prefix}{job.prompt}"
+
+    def _resolve_notification_chats(self) -> list[int]:
+        if self.notify_chat_id is not None:
+            return [self.notify_chat_id]
+        if FORUM_GROUP_ID is not None:
+            return [FORUM_GROUP_ID]
+        chat_ids: list[int] = []
+        for entry in load_authorized_users():
+            try:
+                chat_ids.append(int(entry))
+            except ValueError:
+                pass
+        return chat_ids
+
+    async def _notify_job_started(self, job: MeshJob) -> None:
+        if not self.notify_telegram or not self._bot:
+            return
+        chat_ids = self._resolve_notification_chats()
+        if not chat_ids:
+            return
+
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+        markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton(f"⏹️ Cancelar job {job.job_id}", callback_data=f"mesh_cancel_job:{job.job_id}")]
+        ])
+        preview = html.escape(_truncate_preview(job.prompt, 220))
+        text = (
+            f"🔗 <b>[UziMesh]</b> <code>{html.escape(job.from_node)}</code> → "
+            f"<code>{html.escape(self.node_name)}</code> "
+            f"<i>(hop {job.hop}/{job.max_hops})</i>\n"
+            f"📝 <i>{preview}</i>\n"
+            f"⏳ Executando job <code>{html.escape(job.job_id)}</code>..."
+        )
+        for cid in chat_ids:
+            try:
+                msg = await safe_send(
+                    self._bot,
+                    chat_id=cid,
+                    text=text,
+                    reply_markup=markup,
+                    parse_mode="HTML",
+                )
+                if msg:
+                    job.telegram_messages.append(msg)
+            except Exception as e:
+                logger.debug("Failed to send mesh start notification to chat %s: %s", cid, e)
+
+    async def _notify_job_finished(self, job: MeshJob) -> None:
+        if not self.notify_telegram or not job.telegram_messages:
+            return
+
+        duration = (job.finished_at or time.time()) - job.created_at
+        prompt_preview = html.escape(_truncate_preview(job.prompt, 160))
+
+        if job.status == "done":
+            resp_preview = html.escape(_truncate_preview(job.response or "(sem resposta)", 260))
+            text = (
+                f"✅ <b>[UziMesh]</b> <code>{html.escape(job.from_node)}</code> → "
+                f"<code>{html.escape(self.node_name)}</code> "
+                f"<i>(hop {job.hop}/{job.max_hops} • {duration:.1f}s)</i>\n"
+                f"📝 <i>{prompt_preview}</i>\n"
+                f"💬 {resp_preview}"
+            )
+        elif job.status == "cancelled":
+            text = (
+                f"⏹️ <b>[UziMesh]</b> <code>{html.escape(job.from_node)}</code> → "
+                f"<code>{html.escape(self.node_name)}</code> "
+                f"<i>(job {html.escape(job.job_id)} cancelado após {duration:.1f}s)</i>\n"
+                f"📝 <i>{prompt_preview}</i>"
+            )
+        else:
+            err_preview = html.escape(_truncate_preview(job.error or "erro desconhecido", 200))
+            text = (
+                f"❌ <b>[UziMesh]</b> <code>{html.escape(job.from_node)}</code> → "
+                f"<code>{html.escape(self.node_name)}</code> "
+                f"<i>(erro após {duration:.1f}s)</i>\n"
+                f"📝 <i>{prompt_preview}</i>\n"
+                f"⚠️ {err_preview}"
+            )
+
+        for msg in job.telegram_messages:
+            try:
+                await safe_edit(msg, text, parse_mode="HTML", reply_markup=None)
+            except Exception as e:
+                logger.debug("Failed to update mesh finish notification: %s", e)
+
+    async def _execute_job(self, job: MeshJob) -> None:
+        runner = self.runner_factory()
+        job.runner = runner
+
+        await self._notify_job_started(job)
+
+        # In case it was cancelled while sending notification
+        if job.status == "cancelled":
+            job.finished_at = time.time()
+            job.done_event.set()
+            await self._notify_job_finished(job)
+            return
+
+        full_prompt = self._build_mesh_prompt(job)
+        try:
+            result = await runner.run(
+                prompt=full_prompt,
+                conversation_id=job.conversation_id,
+                cwd=job.cwd or DEFAULT_WORKSPACE,
+                autopilot=AUTOPILOT_DEFAULT,
+                mode=DEFAULT_MODE or None,
+                model=DEFAULT_MODEL or None,
+                effort=DEFAULT_EFFORT or None,
+            )
+            if job.status == "cancelled" or result.get("status") == "CANCELLED":
+                job.status = "cancelled"
+                job.error = result.get("error") or "Cancelled"
+            elif result.get("status") == "SUCCESS":
+                job.status = "done"
+                job.response = str(result.get("response") or "")
+                if result.get("conversation_id"):
+                    job.conversation_id = str(result["conversation_id"])
+            else:
+                job.status = "error"
+                job.error = str(result.get("error") or "Execution failed")
+                job.response = str(result.get("response") or "")
+        except asyncio.CancelledError:
+            job.status = "cancelled"
+            job.error = "Cancelled"
+        except Exception as e:
+            logger.error("UziMesh job %s failed: %s", job.job_id, e, exc_info=True)
+            job.status = "error"
+            job.error = str(e)
+        finally:
+            job.finished_at = time.time()
+            job.done_event.set()
+            await self._notify_job_finished(job)
+
+    async def cancel_job(self, job_id: str) -> Optional[bool]:
+        """Cancel a running mesh job. Returns None if not found, True if cancelled, False if already finished."""
+        job = self._jobs.get(job_id)
+        if not job:
+            return None
+        if job.status != "running":
+            return False
+
+        job.status = "cancelled"
+        job.error = "Cancelled by user or peer"
+        if job.runner and job.runner.is_running:
+            try:
+                await job.runner.cancel()
+            except Exception as e:
+                logger.debug("Error cancelling mesh runner for job %s: %s", job_id, e)
+        if job.task and not job.task.done():
+            job.task.cancel()
+        return True
+
+    def get_active_jobs(self) -> list[MeshJob]:
+        return [j for j in self._jobs.values() if j.status == "running"]
+
+
+# Module-level singleton used by bot.py and handlers
+mesh_service = MeshService()

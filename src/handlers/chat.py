@@ -11,6 +11,7 @@ from telegram.ext import ContextTypes
 from ..config import INJECT_TELEGRAM_CONTEXT, MEDIA_DIR, FORUM_GROUP_ID
 from ..auth import restricted
 from ..session_manager import session_manager
+from ..mesh_server import mesh_service
 from ..formatters import (
     split_message,
     safe_reply,
@@ -78,11 +79,28 @@ def build_prompt_with_context(
         f"'python -m src.media_helper send --chat-id {target_chat}{thread_arg} --file <path> --caption <optional_caption>'."
         if target_chat else ""
     )
+    mesh_hint = ""
+    if mesh_service.is_running:
+        peers = mesh_service.get_peers()
+        if peers:
+            peer_desc_list = ", ".join(
+                f"{name}" + (f" ({p.desc})" if p.desc else (f" ({p.os})" if p.os else ""))
+                for name, p in sorted(peers.items())
+            )
+            peers_note = f" Known LAN peers: {peer_desc_list}."
+        else:
+            peers_note = ""
+        mesh_hint = (
+            f" You are node '{mesh_service.node_name}' in UziMesh (LAN agent-to-agent network).{peers_note} "
+            f"To check online peers run 'python -m src.mesh_helper peers'. "
+            f"To delegate a task or ask another machine's UziClaw agent run: "
+            f"'python -m src.mesh_helper ask --to <peer> --prompt \"<task>\"'."
+        )
     context_prefix = (
         f"[Context: You are UziClaw, an autonomous personal AI assistant powered by Antigravity, "
         f"running locally on the user's Linux machine and communicating via Telegram with {user_identifier}. "
         f"Keep responses clear, concise, and mobile-friendly where appropriate. "
-        f"Avoid expecting interactive terminal input.{schedule_hint}{media_hint}]\n\n"
+        f"Avoid expecting interactive terminal input.{schedule_hint}{media_hint}{mesh_hint}]\n\n"
     )
     return f"{context_prefix}{prompt_text}"
 
