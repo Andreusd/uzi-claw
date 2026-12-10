@@ -115,6 +115,22 @@ class TestTrayComponent(unittest.TestCase):
                     import ctypes
                     ctypes.windll.gdi32.DeleteObject(ctypes.c_void_p(hbmp))
 
+    def test_windows_terminal_launcher_uses_encoded_command(self):
+        """Verify wt.exe invocations use -EncodedCommand so ';' is never split as a wt subcommand."""
+        import base64
+        from src.tray import _launch_windows_terminal_command
+
+        with patch("src.tray.shutil.which", return_value="C:\\Windows\\wt.exe"), \
+             patch("src.tray.subprocess.Popen") as mock_popen:
+            _launch_windows_terminal_command("Write-Host 'hi'; Get-Content 'bot.log' -Wait", title="UziClaw Logs")
+            mock_popen.assert_called_once()
+            argv = mock_popen.call_args[0][0]
+            self.assertIn("-EncodedCommand", argv)
+            self.assertFalse(any(";" in arg for arg in argv))
+            enc_idx = argv.index("-EncodedCommand") + 1
+            decoded = base64.b64decode(argv[enc_idx]).decode("utf-16le")
+            self.assertIn("Get-Content 'bot.log' -Wait", decoded)
+
 
 if __name__ == "__main__":
     unittest.main()

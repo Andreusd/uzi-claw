@@ -1,5 +1,6 @@
 """Native Linux system tray indicator (StatusNotifierItem + DBusMenu) for UziClaw."""
 
+import base64
 import os
 import shutil
 import sys
@@ -624,15 +625,18 @@ def _resolve_windows_python(windowless: bool = False) -> str:
 
 def _launch_windows_terminal_command(ps_command: str, title: str = "UziClaw") -> None:
     """Open Windows Terminal (if available) or PowerShell executing a PowerShell command."""
+    # Encode as UTF-16LE base64 so wt.exe never splits on ';' or mangles quotes
+    encoded = base64.b64encode(ps_command.encode("utf-16le")).decode("ascii")
+    ps_args = ["powershell.exe", "-NoProfile", "-NoExit", "-EncodedCommand", encoded]
     wt_bin = shutil.which("wt")
     if wt_bin:
         subprocess.Popen(
-            [wt_bin, "--title", title, "powershell.exe", "-NoProfile", "-NoExit", "-Command", ps_command],
+            [wt_bin, "--title", title, "-d", str(PROJECT_ROOT), "--", *ps_args],
             cwd=str(PROJECT_ROOT),
         )
     else:
         subprocess.Popen(
-            ["powershell.exe", "-NoProfile", "-NoExit", "-Command", ps_command],
+            ps_args,
             cwd=str(PROJECT_ROOT),
             creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
         )
@@ -644,7 +648,8 @@ def open_windows_logs() -> None:
     escaped = str(log_path).replace("'", "''")
     ps_cmd = (
         f"Write-Host 'UziClaw Live Logs ({escaped})' -ForegroundColor Cyan; "
-        f"Get-Content -Path '{escaped}' -Tail 50 -Wait"
+        f"if (-not (Test-Path -LiteralPath '{escaped}')) {{ New-Item -ItemType File -Path '{escaped}' -Force | Out-Null }}; "
+        f"Get-Content -LiteralPath '{escaped}' -Tail 50 -Wait"
     )
     try:
         _launch_windows_terminal_command(ps_cmd, title="UziClaw Logs")
