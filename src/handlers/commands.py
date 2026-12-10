@@ -16,7 +16,12 @@ from ..formatters import safe_reply, safe_send, safe_edit, format_usage_data, sp
 from ..antigravity_runner import get_usage
 from ..device_stats import format_device_stats
 from ..scheduler import scheduler_service
-from ..mesh_server import mesh_service, get_primary_lan_ip, build_hmac_headers
+from ..mesh_server import (
+    mesh_service,
+    get_primary_lan_ip,
+    build_hmac_headers,
+    verify_response_hmac_headers,
+)
 from .forum_helper import (
     is_forum_general_chat,
     FORUM_TOPIC_ICONS,
@@ -886,12 +891,23 @@ async def cmd_mesh(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     async def _probe_peer(name: str, peer):
         try:
+            req_headers = build_hmac_headers("GET", "/v1/health", b"", mesh_service.token)
             async with httpx.AsyncClient(timeout=2.0) as client:
                 r = await client.get(
                     f"{peer.url.rstrip('/')}/v1/health",
-                    headers=build_hmac_headers("GET", "/v1/health", b"", mesh_service.token),
+                    headers=req_headers,
                 )
                 if r.status_code == 200:
+                    if not verify_response_hmac_headers(
+                        method="GET",
+                        path_qs="/v1/health",
+                        req_nonce=req_headers["X-Mesh-Nonce"],
+                        status_code=r.status_code,
+                        body=r.content,
+                        headers=r.headers,
+                        expected_token=mesh_service.token,
+                    ):
+                        return name, peer, False, {"error": "invalid response signature"}
                     data = r.json()
                     return name, peer, True, data
                 return name, peer, False, {"error": f"HTTP {r.status_code}"}

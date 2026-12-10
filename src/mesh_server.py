@@ -13,6 +13,8 @@ import os
 import platform
 import secrets
 import socket
+import struct
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -73,16 +75,28 @@ def parse_allowed_subnets(subnets: list[str]) -> list[NetworkType]:
     return parsed
 
 
-def is_ip_allowed(remote_ip: Optional[str], allowed_networks: list[NetworkType]) -> bool:
-    """Return True if remote_ip falls inside at least one allowed subnet."""
-    if not remote_ip or not allowed_networks:
-        return False
+def normalize_ip_str(raw_ip: Optional[str]) -> Optional[str]:
+    """Normalize an IP string (strip %zone, unwrap IPv4-mapped IPv6) or return None if invalid."""
+    if not raw_ip or not isinstance(raw_ip, str):
+        return None
+    cleaned = raw_ip.strip().split("%", 1)[0]
+    if not cleaned:
+        return None
     try:
-        addr = ipaddress.ip_address(remote_ip.split("%", 1)[0])
+        addr = ipaddress.ip_address(cleaned)
         if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
             addr = addr.ipv4_mapped
+        return str(addr)
     except ValueError:
+        return None
+
+
+def is_ip_allowed(remote_ip: Optional[str], allowed_networks: list[NetworkType]) -> bool:
+    """Return True if remote_ip falls inside at least one allowed subnet."""
+    norm = normalize_ip_str(remote_ip)
+    if not norm or not allowed_networks:
         return False
+    addr = ipaddress.ip_address(norm)
     return any(addr in net for net in allowed_networks)
 
 
@@ -155,6 +169,48 @@ def verify_hmac_headers(
     return True
 
 
+def build_response_hmac_signature(
+    method: str,
+    path_qs: str,
+    req_nonce: str,
+    status_code: int,
+    body: bytes = b"",
+    token: str = "",
+) -> str:
+    """Build HMAC-SHA256 signature for an HTTP response bound to the client's request nonce."""
+    body_hash = hashlib.sha256(body).hexdigest()
+    canonical = (
+        f"RESP\n{method.upper()}\n{path_qs}\n{req_nonce}\n{int(status_code)}\n{body_hash}"
+    ).encode("utf-8")
+    return hmac.new(token.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+
+
+def verify_response_hmac_headers(
+    method: str,
+    path_qs: str,
+    req_nonce: str,
+    status_code: int,
+    body: bytes,
+    headers: Any,
+    expected_token: str,
+) -> bool:
+    """Verify server response HMAC-SHA256 signature bound to the request nonce."""
+    if not expected_token or not req_nonce or not headers:
+        return False
+    supplied_sig = headers.get("X-Mesh-Response-Signature")
+    if not supplied_sig or not isinstance(supplied_sig, str):
+        return False
+    expected_sig = build_response_hmac_signature(
+        method=method,
+        path_qs=path_qs,
+        req_nonce=req_nonce,
+        status_code=status_code,
+        body=body,
+        token=expected_token,
+    )
+    return hmac.compare_digest(supplied_sig, expected_sig)
+
+
 def sign_discovery_payload(payload: dict[str, Any], token: str) -> bytes:
     """Serialize and HMAC-SHA256 sign a UDP discovery packet (token is never transmitted)."""
     body = dict(payload)
@@ -170,8 +226,9 @@ def verify_discovery_payload(
     raw: bytes,
     token: str,
     max_clock_skew: float = 60.0,
+    sender_ip: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
-    """Verify HMAC signature and timestamp window of a received UDP discovery packet."""
+    """Verify HMAC signature, timestamp window, and optional sender IP binding of a UDP discovery packet."""
     if not token or not raw or len(raw) > 4096:
         return None
     try:
@@ -191,6 +248,21 @@ def verify_discovery_payload(
             return None
         if abs(time.time() - float(ts)) > max_clock_skew:
             return None
+
+        # Enforce sender IP binding for announce packets to prevent cross-IP UDP broadcast replay
+        if sender_ip is not None and payload.get("type") == "announce":
+            norm_sender = normalize_ip_str(sender_ip)
+            if not norm_sender:
+                return None
+            raw_ips = payload.get("ips")
+            if not isinstance(raw_ips, list) or not raw_ips:
+                return None
+            declared_ips = {
+                norm for entry in raw_ips if isinstance(entry, str) and (norm := normalize_ip_str(entry))
+            }
+            if norm_sender not in declared_ips:
+                return None
+
         return payload
     except Exception:
         return None
@@ -209,6 +281,56 @@ def get_primary_lan_ip() -> Optional[str]:
     finally:
         sock.close()
     return None
+
+
+def get_local_lan_ips(allowed_networks: Optional[list[NetworkType]] = None) -> list[str]:
+    """Dynamically enumerate this host's active non-loopback LAN IPv4 addresses (Linux + Windows)."""
+    candidates: set[str] = set()
+
+    primary = get_primary_lan_ip()
+    if primary:
+        candidates.add(primary)
+
+    # Linux: enumerate all UP interfaces via SIOCGIFADDR (covers multi-NIC Ethernet + Wi-Fi without extra deps)
+    if sys.platform.startswith("linux"):
+        try:
+            import fcntl
+
+            siocgifaddr = 0x8915
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                for _, ifname in socket.if_nameindex():
+                    try:
+                        ifreq = struct.pack("256s", ifname.encode("utf-8")[:15])
+                        res = fcntl.ioctl(sock.fileno(), siocgifaddr, ifreq)
+                        ip_str = socket.inet_ntoa(res[20:24])
+                        if ip_str:
+                            candidates.add(ip_str)
+                    except OSError:
+                        continue
+        except Exception:
+            pass
+
+    # Cross-platform fallback (covers Windows multi-NIC hosts)
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip_str = info[4][0]
+            if ip_str:
+                candidates.add(ip_str)
+    except OSError:
+        pass
+
+    result: list[str] = []
+    for raw in sorted(candidates):
+        norm = normalize_ip_str(raw)
+        if not norm:
+            continue
+        addr = ipaddress.ip_address(norm)
+        if addr.is_loopback or addr.is_unspecified or addr.is_link_local:
+            continue
+        if allowed_networks and not is_ip_allowed(norm, allowed_networks):
+            continue
+        result.append(norm)
+    return result
 
 
 def get_lan_broadcast_targets() -> list[str]:
@@ -552,6 +674,7 @@ class MeshService:
                 "port": self.port,
                 "os": self.os_name,
                 "desc": self.node_desc,
+                "ips": get_local_lan_ips(self.allowed_networks),
             },
             self.token,
         )
@@ -600,8 +723,12 @@ class MeshService:
         if not is_ip_allowed(sender_ip, self.allowed_networks):
             return
 
-        payload = verify_discovery_payload(data, self.token)
+        payload = verify_discovery_payload(data, self.token, sender_ip=sender_ip)
         if not payload:
+            return
+
+        norm_sender_ip = normalize_ip_str(sender_ip)
+        if not norm_sender_ip:
             return
 
         msg_type = payload.get("type")
@@ -627,7 +754,7 @@ class MeshService:
                 return
 
             prev = self._discovered_peers.get(peer_node)
-            new_url = f"http://{sender_ip}:{peer_port}"
+            new_url = f"http://{norm_sender_ip}:{peer_port}"
             changed = prev is None or prev.url != new_url or prev.desc != str(payload.get("desc", ""))
             self._discovered_peers[peer_node] = PeerInfo(
                 name=peer_node,
@@ -636,7 +763,7 @@ class MeshService:
                 desc=str(payload.get("desc", "")).strip(),
                 source="discovered",
                 last_seen=time.time(),
-                ip=sender_ip,
+                ip=norm_sender_ip,
                 port=peer_port,
             )
             if changed:
@@ -722,7 +849,19 @@ class MeshService:
             logger.warning("UziMesh rejected unauthorized/invalid HMAC request from %s", request.remote)
             return web.json_response({"error": "unauthorized"}, status=401)
 
-        return await handler(request)
+        req_nonce = request.headers.get("X-Mesh-Nonce", "")
+        resp = await handler(request)
+        if isinstance(resp, web.Response):
+            raw_body = bytes(resp.body) if resp.body is not None else b""
+            resp.headers["X-Mesh-Response-Signature"] = build_response_hmac_signature(
+                method=request.method,
+                path_qs=request.rel_url.raw_path_qs,
+                req_nonce=req_nonce,
+                status_code=resp.status,
+                body=raw_body,
+                token=self.token,
+            )
+        return resp
 
     async def _handle_health(self, request: web.Request) -> web.Response:
         active = sum(1 for j in self._jobs.values() if j.status == "running")

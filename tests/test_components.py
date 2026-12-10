@@ -39,8 +39,61 @@ class TestBotComponents(unittest.TestCase):
             bad_user = DummyUser(99999, username="bad_actor")
             self.assertFalse(is_user_authorized(bad_user))
 
+            # Ensure strict numeric vs username matching and explicit bool return
+            empty_username_user = DummyUser(99999, username="")
+            self.assertIs(is_user_authorized(empty_username_user), False)
+
+            bool_id_user = DummyUser(True, username="TestUser")
+            self.assertIs(is_user_authorized(bool_id_user), False)
+
+            none_id_user = DummyUser(None, username="None")
+            auth._AUTHORIZED_USERS = {"None"}
+            self.assertIs(is_user_authorized(DummyUser(None, username="other")), False)
+            self.assertIs(is_user_authorized(none_id_user), True)
+
             none_user = None
             self.assertFalse(is_user_authorized(none_user))
+
+    def test_auth_fail_closed_when_file_deleted_and_throttle_uid_zero(self):
+        import tempfile
+        from unittest.mock import patch
+        from src import auth
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            auth_file = Path(tmpdir) / "authorized_users.txt"
+            auth_file.write_text("740821374\n", encoding="utf-8")
+            with patch.object(auth, "AUTHORIZED_USERS_FILE", auth_file):
+                auth._AUTHORIZED_USERS.clear()
+                auth._LAST_LOADED_MTIME = 0.0
+                self.assertEqual(auth.load_authorized_users(force=True), {"740821374"})
+                # Deleting the file must clear cached entries (fail closed)
+                auth_file.unlink()
+                self.assertEqual(auth.load_authorized_users(), set())
+
+        # Alert throttling must also apply when user_id == 0
+        auth._ALERT_TIMESTAMPS.clear()
+        for _ in range(auth._MAX_ALERTS_PER_WINDOW):
+            self.assertFalse(auth._should_throttle_alert(0))
+        self.assertTrue(auth._should_throttle_alert(0))
+
+    def test_secret_redacting_formatter(self):
+        import logging
+        import main
+
+        fmt = main.SecretRedactingFormatter("%(message)s", secrets=("BOT_SECRET_123", "MESH_SECRET_456"))
+        rec = logging.LogRecord(
+            name="httpx",
+            level=logging.WARNING,
+            pathname=__file__,
+            lineno=1,
+            msg="POST https://api.telegram.org/bot%s/getUpdates token=%s",
+            args=("BOT_SECRET_123", "MESH_SECRET_456"),
+            exc_info=None,
+        )
+        rendered = fmt.format(rec)
+        self.assertNotIn("BOT_SECRET_123", rendered)
+        self.assertNotIn("MESH_SECRET_456", rendered)
+        self.assertIn("[REDACTED]", rendered)
 
     def test_unauthorized_notification(self):
         from unittest.mock import AsyncMock, MagicMock, patch

@@ -32,15 +32,47 @@ from src.mesh_server import (
     build_hmac_headers,
     get_lan_broadcast_targets,
     load_static_peers,
+    normalize_ip_str,
     sign_discovery_payload,
     verify_discovery_payload,
+    verify_response_hmac_headers,
 )
+
+
+class MeshResponseAuthError(RuntimeError):
+    """Raised when an HTTP response from a mesh peer fails HMAC verification."""
+
+
+def _verify_peer_response(
+    method: str,
+    path_qs: str,
+    req_nonce: str,
+    resp: httpx.Response,
+    token: str,
+) -> httpx.Response:
+    # Pre-auth 401/403 rejections are intentionally unsigned by the server
+    if resp.status_code in (401, 403):
+        return resp
+    if not verify_response_hmac_headers(
+        method=method,
+        path_qs=path_qs,
+        req_nonce=req_nonce,
+        status_code=resp.status_code,
+        body=resp.content,
+        headers=resp.headers,
+        expected_token=token,
+    ):
+        raise MeshResponseAuthError(
+            f"Assinatura HMAC de resposta ausente ou inválida de {resp.url} (HTTP {resp.status_code})"
+        )
+    return resp
 
 
 def _signed_get(url: str, path_qs: str, token: Optional[str] = None, timeout: float = 10.0) -> httpx.Response:
     tok = MESH_TOKEN if token is None else token
     headers = build_hmac_headers("GET", path_qs, b"", tok)
-    return httpx.get(f"{url.rstrip('/')}{path_qs}", headers=headers, timeout=timeout)
+    resp = httpx.get(f"{url.rstrip('/')}{path_qs}", headers=headers, timeout=timeout)
+    return _verify_peer_response("GET", path_qs, headers["X-Mesh-Nonce"], resp, tok)
 
 
 def _signed_post(
@@ -59,7 +91,8 @@ def _signed_post(
     headers = build_hmac_headers("POST", path_qs, body, tok)
     if payload is not None:
         headers["Content-Type"] = "application/json"
-    return httpx.post(f"{url.rstrip('/')}{path_qs}", content=body, headers=headers, timeout=timeout)
+    resp = httpx.post(f"{url.rstrip('/')}{path_qs}", content=body, headers=headers, timeout=timeout)
+    return _verify_peer_response("POST", path_qs, headers["X-Mesh-Nonce"], resp, tok)
 
 
 def probe_lan_peers(
@@ -102,8 +135,11 @@ def probe_lan_peers(
             except OSError:
                 break
 
-            payload = verify_discovery_payload(data, token)
+            payload = verify_discovery_payload(data, token, sender_ip=sender_ip)
             if not payload or payload.get("type") != "announce":
+                continue
+            norm_sender_ip = normalize_ip_str(sender_ip)
+            if not norm_sender_ip:
                 continue
             peer_node = str(payload.get("node", "")).strip().lower()
             if not peer_node or peer_node == node_name.lower():
@@ -112,14 +148,16 @@ def probe_lan_peers(
                 peer_port = int(payload.get("port", 8765))
             except (TypeError, ValueError):
                 continue
+            if not (1 <= peer_port <= 65535):
+                continue
             found[peer_node] = PeerInfo(
                 name=peer_node,
-                url=f"http://{sender_ip}:{peer_port}",
+                url=f"http://{norm_sender_ip}:{peer_port}",
                 os=str(payload.get("os", "")).strip(),
                 desc=str(payload.get("desc", "")).strip(),
                 source="discovered",
                 last_seen=time.time(),
-                ip=sender_ip,
+                ip=norm_sender_ip,
                 port=peer_port,
             )
     except OSError:

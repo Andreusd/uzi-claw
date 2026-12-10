@@ -19,11 +19,13 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.mesh_server import (
     MeshService,
     build_hmac_headers,
+    build_response_hmac_signature,
     is_ip_allowed,
     parse_allowed_subnets,
     sign_discovery_payload,
     verify_discovery_payload,
     verify_hmac_headers,
+    verify_response_hmac_headers,
 )
 from src import mesh_helper
 
@@ -140,6 +142,60 @@ def test_discovery_hmac_signing_and_replay_protection():
     assert verify_discovery_payload(old_pkt, token, max_clock_skew=60.0) is None
 
 
+def test_discovery_sender_ip_binding_blocks_cross_ip_replay():
+    token = "super-secret-mesh-token"
+    pkt = sign_discovery_payload(
+        {"type": "announce", "node": "fedora", "port": 8765, "ips": ["192.168.0.21", "192.168.0.29"]},
+        token,
+    )
+
+    # Matching declared IPv4 (and IPv4-mapped IPv6) passes
+    assert verify_discovery_payload(pkt, token, sender_ip="192.168.0.21") is not None
+    assert verify_discovery_payload(pkt, token, sender_ip="::ffff:192.168.0.29") is not None
+
+    # Replayed from a different LAN IP is rejected
+    assert verify_discovery_payload(pkt, token, sender_ip="192.168.0.99") is None
+
+    # Missing, empty, or malformed ips list rejected when sender_ip enforcement is active
+    no_ips_pkt = sign_discovery_payload({"type": "announce", "node": "fedora", "port": 8765}, token)
+    assert verify_discovery_payload(no_ips_pkt, token, sender_ip="192.168.0.21") is None
+
+    empty_ips_pkt = sign_discovery_payload({"type": "announce", "node": "fedora", "port": 8765, "ips": []}, token)
+    assert verify_discovery_payload(empty_ips_pkt, token, sender_ip="192.168.0.21") is None
+
+    bad_type_pkt = sign_discovery_payload(
+        {"type": "announce", "node": "fedora", "port": 8765, "ips": "192.168.0.21"},
+        token,
+    )
+    assert verify_discovery_payload(bad_type_pkt, token, sender_ip="192.168.0.21") is None
+
+    # Probe packets do not require ips
+    probe_pkt = sign_discovery_payload({"type": "probe", "node": "yoga"}, token)
+    assert verify_discovery_payload(probe_pkt, token, sender_ip="192.168.0.2") is not None
+
+
+def test_http_response_hmac_signing_and_verification():
+    token = "resp-secret"
+    body = b'{"status":"ok"}'
+    sig = build_response_hmac_signature("GET", "/v1/health", "nonce1234", 200, body, token)
+    headers = {"X-Mesh-Response-Signature": sig}
+
+    assert verify_response_hmac_headers("GET", "/v1/health", "nonce1234", 200, body, headers, token)
+    assert not verify_response_hmac_headers("GET", "/v1/health", "wrongnonce", 200, body, headers, token)
+    assert not verify_response_hmac_headers("GET", "/v1/health", "nonce1234", 500, body, headers, token)
+    assert not verify_response_hmac_headers("GET", "/v1/health", "nonce1234", 200, b'{"status":"evil"}', headers, token)
+    assert not verify_response_hmac_headers("GET", "/v1/health", "nonce1234", 200, body, headers, "wrong-token")
+    assert not verify_response_hmac_headers("GET", "/v1/health", "nonce1234", 200, body, {}, token)
+
+    # Unsigned 200 response rejected by mesh_helper; unsigned 401/403 passed through as auth error
+    unsigned_200 = httpx.Response(200, content=body, request=httpx.Request("GET", "http://127.0.0.1:8765/v1/health"))
+    with pytest.raises(mesh_helper.MeshResponseAuthError):
+        mesh_helper._verify_peer_response("GET", "/v1/health", "nonce1234", unsigned_200, token)
+
+    unsigned_401 = httpx.Response(401, content=b'{"error":"unauthorized"}', request=httpx.Request("GET", "http://127.0.0.1:8765/v1/health"))
+    assert mesh_helper._verify_peer_response("GET", "/v1/health", "nonce1234", unsigned_401, token).status_code == 401
+
+
 # ---------------------------------------------------------------------------
 # End-to-End HTTP Server, Jobs, Anti-Loop & Telegram Notification Tests
 # ---------------------------------------------------------------------------
@@ -197,19 +253,30 @@ def test_mesh_server_http_auth_tasks_and_loop_protection(tmp_path: Path):
 
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
-                # 1. Missing headers & legacy plaintext Bearer both rejected
+                # 1. Missing headers & legacy plaintext Bearer both rejected (and pre-auth 401 is unsigned)
                 r_unauth = await client.get(f"{base_url}/v1/health")
                 assert r_unauth.status_code == 401
+                assert "X-Mesh-Response-Signature" not in r_unauth.headers
                 r_bearer = await client.get(
                     f"{base_url}/v1/health",
                     headers={"Authorization": "Bearer tok-abc"},
                 )
                 assert r_bearer.status_code == 401
+                assert "X-Mesh-Response-Signature" not in r_bearer.headers
 
-                # 2. Health succeeds with valid HMAC headers, and replaying same headers fails
+                # 2. Health succeeds with valid HMAC headers + signed response, and replaying same headers fails
                 h_once = signed_get_headers("/v1/health")
                 r_health = await client.get(f"{base_url}/v1/health", headers=h_once)
                 assert r_health.status_code == 200
+                assert verify_response_hmac_headers(
+                    "GET",
+                    "/v1/health",
+                    h_once["X-Mesh-Nonce"],
+                    r_health.status_code,
+                    r_health.content,
+                    r_health.headers,
+                    "tok-abc",
+                )
                 hdata = r_health.json()
                 assert hdata["node"] == "desktop"
                 assert hdata["status"] == "ok"
@@ -217,9 +284,30 @@ def test_mesh_server_http_auth_tasks_and_loop_protection(tmp_path: Path):
                 r_replay = await client.get(f"{base_url}/v1/health", headers=h_once)
                 assert r_replay.status_code == 401
 
-                # 3. UDP discovery packet merges with static peers
+                # 3. UDP discovery packet merges with static peers (requires matching declared IP)
+                spoofed_pkt = sign_discovery_payload(
+                    {
+                        "type": "announce",
+                        "node": "spoofed",
+                        "port": 8765,
+                        "os": "linux",
+                        "desc": "Spoofed replay",
+                        "ips": ["192.168.0.21"],
+                    },
+                    "tok-abc",
+                )
+                svc.handle_discovery_datagram(spoofed_pkt, "127.0.0.1", 55555, None)
+                assert "spoofed" not in svc.get_peers()
+
                 pkt = sign_discovery_payload(
-                    {"type": "announce", "node": "fedora", "port": 8765, "os": "linux", "desc": "Home Linux"},
+                    {
+                        "type": "announce",
+                        "node": "fedora",
+                        "port": 8765,
+                        "os": "linux",
+                        "desc": "Home Linux",
+                        "ips": ["127.0.0.1"],
+                    },
                     "tok-abc",
                 )
                 svc.handle_discovery_datagram(pkt, "127.0.0.1", 55555, None)
@@ -292,6 +380,7 @@ def test_mesh_server_disallowed_subnet_returns_403(tmp_path: Path):
                     headers=build_hmac_headers("GET", "/v1/health", b"", "tok-xyz"),
                 )
                 assert r.status_code == 403
+                assert "X-Mesh-Response-Signature" not in r.headers
         finally:
             await svc.stop()
 

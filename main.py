@@ -9,16 +9,36 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.config import TELEGRAM_TOKEN, ENABLE_TRAY_ICON
+from src.config import TELEGRAM_TOKEN, MESH_TOKEN, ENABLE_TRAY_ICON
 from src.session_manager import session_manager
 from src.tray import start_tray_in_background, stop_tray
 from logging.handlers import RotatingFileHandler
 from src.bot import create_application
 
 
+class SecretRedactingFormatter(logging.Formatter):
+    """Log formatter that scrubs configured secrets from formatted log lines and tracebacks."""
+
+    def __init__(self, fmt: str, datefmt: str | None = None, secrets: tuple[str, ...] = ()):
+        super().__init__(fmt=fmt, datefmt=datefmt)
+        self._secrets = tuple(s for s in secrets if s)
+
+    def format(self, record: logging.LogRecord) -> str:
+        rendered = super().format(record)
+        for secret in self._secrets:
+            if secret in rendered:
+                rendered = rendered.replace(secret, "[REDACTED]")
+        return rendered
+
+
 def setup_logging() -> None:
-    """Configure console and rotating file logging."""
+    """Configure console and rotating file logging with secret redaction."""
     log_format = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+    formatter = SecretRedactingFormatter(
+        log_format,
+        datefmt="%Y-%m-%d %H:%M:%S",
+        secrets=(TELEGRAM_TOKEN, MESH_TOKEN),
+    )
     handlers = [
         logging.StreamHandler(),
         RotatingFileHandler(
@@ -28,12 +48,16 @@ def setup_logging() -> None:
             encoding="utf-8",
         ),
     ]
+    for handler in handlers:
+        handler.setFormatter(formatter)
+
     logging.basicConfig(
         level=logging.INFO,
-        format=log_format,
-        datefmt="%Y-%m-%d %H:%M:%S",
         handlers=handlers,
     )
+    # Prevent per-poll Telegram Bot API URLs (containing TELEGRAM_TOKEN) from flooding logs
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 def main() -> None:

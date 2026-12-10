@@ -89,7 +89,7 @@ async def notify_unauthorized_access(update: Update, context: ContextTypes.DEFAU
     user = update.effective_user
     user_id = getattr(user, "id", None) or 0
 
-    if user_id and _should_throttle_alert(user_id):
+    if _should_throttle_alert(user_id):
         logger.warning("Throttled unauthorized access notification for user id=%s", user_id)
         return
 
@@ -143,6 +143,8 @@ def load_authorized_users(force: bool = False) -> set[str]:
 
     if not AUTHORIZED_USERS_FILE.exists():
         logger.warning("Authorized users file not found: %s", AUTHORIZED_USERS_FILE)
+        _AUTHORIZED_USERS.clear()
+        _LAST_LOADED_MTIME = 0.0
         return _AUTHORIZED_USERS
 
     try:
@@ -163,6 +165,9 @@ def load_authorized_users(force: bool = False) -> set[str]:
                 users.add(line.lstrip("@"))
     except Exception as e:
         logger.error("Failed to read %s: %s", AUTHORIZED_USERS_FILE, e)
+        _AUTHORIZED_USERS.clear()
+        _LAST_LOADED_MTIME = 0.0
+        return _AUTHORIZED_USERS
 
     _AUTHORIZED_USERS.clear()
     _AUTHORIZED_USERS.update(users)
@@ -183,14 +188,19 @@ def is_user_authorized(user) -> bool:
 
     load_authorized_users()
 
-    user_id_str = str(user.id)
-    username = (user.username or "").lstrip("@")
-
     authorized_list = _AUTHORIZED_USERS
-    authorized_lower = {u.lower() for u in authorized_list}
+    numeric_entries = {u for u in authorized_list if u.isascii() and u.isdigit()}
+    username_entries = {u.lower() for u in authorized_list if not (u.isascii() and u.isdigit())}
 
-    is_auth = user_id_str in authorized_list or (username and username.lower() in authorized_lower)
-    logger.debug("User auth check: id=%s username=%s authorized=%s", user_id_str, username, is_auth)
+    uid = getattr(user, "id", None)
+    id_match = isinstance(uid, int) and not isinstance(uid, bool) and str(uid) in numeric_entries
+
+    raw_username = getattr(user, "username", None)
+    username = raw_username.lstrip("@").lower() if isinstance(raw_username, str) else ""
+    username_match = bool(username) and username in username_entries
+
+    is_auth = bool(id_match or username_match)
+    logger.debug("User auth check: id=%s username=%s authorized=%s", uid, username, is_auth)
     return is_auth
 
 
