@@ -1,10 +1,18 @@
 """Unit tests for the system tray indicator component."""
 
+import sys
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
-from src.tray import HAS_DBUS, ICONS_DIR, start_tray_in_background
+from src.tray import (
+    HAS_DBUS,
+    HAS_PYSTRAY,
+    ICONS_DIR,
+    WindowsTrayManager,
+    start_tray_in_background,
+    stop_tray,
+)
 from src.session_manager import SessionManager, SessionState
 
 
@@ -19,12 +27,58 @@ class TestTrayComponent(unittest.TestCase):
         self.assertTrue((icons_path / "uziclaw-active.png").exists(), "uziclaw-active.png missing")
 
     def test_headless_fallback(self):
-        """Verify start_tray_in_background falls back gracefully when display is missing."""
+        """Verify start_tray_in_background falls back gracefully and cleans up cleanly."""
         mock_sm = MagicMock(spec=SessionManager)
-        # Should not throw unhandled exceptions
-        app = start_tray_in_background(session_manager=mock_sm)
-        # In headless or test environment, app is either None or an instance
-        self.assertTrue(app is None or hasattr(app, "run"))
+        try:
+            app = start_tray_in_background(session_manager=mock_sm)
+            # In headless or test environment, app is None (Linux headless) or a valid tray controller
+            self.assertTrue(app is None or hasattr(app, "run") or hasattr(app, "stop"))
+        finally:
+            stop_tray()
+
+    def test_windows_tray_menu_and_actions(self):
+        """Verify Windows tray menu removes folder-opening items and supports restart, logs, mesh, and controls."""
+        sm = SessionManager()
+        sess = sm.get_session(12345)
+        sess.autopilot = True
+
+        tray = WindowsTrayManager(session_manager=sm)
+        self.assertEqual(tray.get_activity_status(), (False, "Online (Idle)"))
+        self.assertTrue(tray._is_autopilot_enabled())
+
+        # Toggle autopilot updates active sessions
+        tray.toggle_autopilot()
+        self.assertFalse(sess.autopilot)
+        self.assertFalse(tray._is_autopilot_enabled())
+
+        # Reset session clears conversation_id
+        sess.conversation_id = "conv-abc"
+        tray.reset_current_session()
+        self.assertIsNone(sess.conversation_id)
+
+        # Restart stops tray, spawns detached delayed restart, and triggers main shutdown
+        with patch.object(tray, "stop") as mock_stop, \
+             patch("src.tray.spawn_windows_delayed_restart") as mock_spawn, \
+             patch.object(tray, "_request_main_shutdown") as mock_shutdown:
+            tray.restart_app()
+            mock_stop.assert_called_once()
+            mock_spawn.assert_called_once_with(delay_seconds=2.0)
+            mock_shutdown.assert_called_once()
+
+        # Verify menu items on Windows (when pystray is available)
+        if sys.platform == "win32" and HAS_PYSTRAY:
+            menu = tray._build_menu()
+            labels = [str(item.text) for item in menu.items if getattr(item, "text", None)]
+            joined = "\n".join(labels)
+            self.assertIn("Restart UziClaw", joined)
+            self.assertIn("Quit & Stop UziClaw", joined)
+            self.assertIn("View Live Logs", joined)
+            self.assertIn("Edit Configuration (.env)", joined)
+            self.assertIn("Start Fresh Conversation", joined)
+            self.assertIn("Autopilot", joined)
+            self.assertNotIn("Open Working Folder", joined)
+            self.assertNotIn("Open Project Folder", joined)
+            self.assertNotIn("Open Antigravity Brain", joined)
 
 
 if __name__ == "__main__":

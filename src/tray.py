@@ -1,6 +1,7 @@
 """Native Linux system tray indicator (StatusNotifierItem + DBusMenu) for UziClaw."""
 
 import os
+import shutil
 import sys
 import time
 import logging
@@ -582,12 +583,15 @@ def open_config_file():
         subprocess.Popen(["xdg-open", str(ENV_FILE)])
 
 
-def generate_tray_icon(size: int = 64) -> Optional[Any]:
+def generate_tray_icon(size: int = 64, active: bool = False) -> Optional[Any]:
     """Generate or load an icon image for the Windows system tray."""
     if not Image:
         return None
 
-    crab_path = PROJECT_ROOT / "icons" / "uziclaw.png"
+    icon_filename = "uziclaw-active.png" if active else "uziclaw.png"
+    crab_path = PROJECT_ROOT / "icons" / icon_filename
+    if not crab_path.exists():
+        crab_path = PROJECT_ROOT / "icons" / "uziclaw.png"
     if crab_path.exists():
         try:
             img = Image.open(crab_path).convert("RGBA")
@@ -605,21 +609,298 @@ def generate_tray_icon(size: int = 64) -> Optional[Any]:
     draw.polygon(points, fill=(255, 255, 255))
     inner_points = [(size // 2, 26), (size - 24, size - 18), (24, size - 18)]
     draw.polygon(inner_points, fill=(235, 71, 26))
-    draw.ellipse((size - 18, size - 18, size - 2, size - 2), fill=(0, 230, 118), outline=(255, 255, 255), width=2)
+    dot_color = (255, 193, 7) if active else (0, 230, 118)
+    draw.ellipse((size - 18, size - 18, size - 2, size - 2), fill=dot_color, outline=(255, 255, 255), width=2)
     return img
 
 
+def _resolve_windows_python(windowless: bool = False) -> str:
+    """Resolve python.exe or pythonw.exe alongside the current interpreter."""
+    py_exe = Path(sys.executable)
+    target_name = "pythonw.exe" if windowless else "python.exe"
+    candidate = py_exe.with_name(target_name)
+    return str(candidate if candidate.exists() else py_exe)
+
+
+def _launch_windows_terminal_command(ps_command: str, title: str = "UziClaw") -> None:
+    """Open Windows Terminal (if available) or PowerShell executing a PowerShell command."""
+    wt_bin = shutil.which("wt")
+    if wt_bin:
+        subprocess.Popen(
+            [wt_bin, "--title", title, "powershell.exe", "-NoProfile", "-NoExit", "-Command", ps_command],
+            cwd=str(PROJECT_ROOT),
+        )
+    else:
+        subprocess.Popen(
+            ["powershell.exe", "-NoProfile", "-NoExit", "-Command", ps_command],
+            cwd=str(PROJECT_ROOT),
+            creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+        )
+
+
+def open_windows_logs() -> None:
+    """Open a live tail of bot.log in Windows Terminal or PowerShell."""
+    log_path = PROJECT_ROOT / "bot.log"
+    escaped = str(log_path).replace("'", "''")
+    ps_cmd = (
+        f"Write-Host 'UziClaw Live Logs ({escaped})' -ForegroundColor Cyan; "
+        f"Get-Content -Path '{escaped}' -Tail 50 -Wait"
+    )
+    try:
+        _launch_windows_terminal_command(ps_cmd, title="UziClaw Logs")
+    except Exception as e:
+        logger.error("Failed to open Windows live logs: %s", e)
+
+
+def open_windows_mesh_peers() -> None:
+    """Run an active UziMesh peer probe in Windows Terminal or PowerShell."""
+    py_console = _resolve_windows_python(windowless=False).replace("'", "''")
+    proj_dir = str(PROJECT_ROOT).replace("'", "''")
+    ps_cmd = (
+        f"Set-Location '{proj_dir}'; "
+        f"& '{py_console}' -m src.mesh_helper peers --probe"
+    )
+    try:
+        _launch_windows_terminal_command(ps_cmd, title="UziMesh Peers")
+    except Exception as e:
+        logger.error("Failed to open UziMesh peers console: %s", e)
+
+
+def open_windows_config() -> None:
+    """Open .env directly in Notepad on Windows."""
+    if not ENV_FILE.exists():
+        logger.warning("Config file not found: %s", ENV_FILE)
+        return
+    try:
+        subprocess.Popen(["notepad.exe", str(ENV_FILE)], cwd=str(PROJECT_ROOT))
+    except Exception as e:
+        logger.error("Failed to open .env in Notepad: %s", e)
+
+
+def spawn_windows_delayed_restart(delay_seconds: float = 2.0) -> None:
+    """Spawn a detached hidden helper that restarts UziClaw after a brief shutdown delay."""
+    target_exe = _resolve_windows_python(windowless=True)
+    main_script = str(PROJECT_ROOT / "main.py")
+    proj_dir = str(PROJECT_ROOT)
+    flags = (
+        getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        | getattr(subprocess, "DETACHED_PROCESS", 0)
+        | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    )
+    helper_code = (
+        f"import time, subprocess; "
+        f"time.sleep({float(delay_seconds):.2f}); "
+        f"subprocess.Popen([{target_exe!r}, {main_script!r}], cwd={proj_dir!r}, creationflags={flags})"
+    )
+    subprocess.Popen([target_exe, "-c", helper_code], cwd=proj_dir, creationflags=flags)
+
+
 class WindowsTrayManager:
-    """Manages the Windows system tray icon and menus using pystray."""
+    """Manages the Windows system tray icon and dynamic menus using pystray."""
 
     def __init__(self, session_manager=None):
         self.session_manager = session_manager
         self._icon: Optional["pystray.Icon"] = None
         self._is_running = False
+        self._idle_image: Optional[Any] = None
+        self._active_image: Optional[Any] = None
+        self._last_active: Optional[bool] = None
 
     @property
     def is_available(self) -> bool:
         return HAS_PYSTRAY and pystray is not None
+
+    def _get_mesh_service(self):
+        try:
+            from .mesh_server import mesh_service
+            return mesh_service
+        except Exception:
+            return None
+
+    def get_activity_status(self) -> tuple[bool, str]:
+        """Return (is_running, human_status) across sessions and UziMesh jobs."""
+        if self.session_manager:
+            sessions = getattr(self.session_manager, "_sessions", {})
+            for session in sessions.values():
+                if session.terminal_runner and session.terminal_runner.is_running:
+                    return True, "Running Shell Command"
+                if session.runner and session.runner.is_running:
+                    return True, "Processing Agent Turn..."
+
+        mesh = self._get_mesh_service()
+        if mesh and getattr(mesh, "is_running", False):
+            active_jobs = mesh.get_active_jobs()
+            if active_jobs:
+                count = len(active_jobs)
+                return True, f"Running Mesh Job ({count})"
+
+        return False, "Online (Idle)"
+
+    def _get_status_label(self) -> str:
+        is_running, desc = self.get_activity_status()
+        bullet = "⚡" if is_running else "🟢"
+        return f"  {bullet} Status: {desc}"
+
+    def _is_mesh_enabled(self) -> bool:
+        mesh = self._get_mesh_service()
+        return bool(mesh and getattr(mesh, "enabled", False))
+
+    def _get_mesh_label(self) -> str:
+        mesh = self._get_mesh_service()
+        if not mesh or not getattr(mesh, "enabled", False):
+            return "  🕸️ UziMesh: Disabled"
+        if not getattr(mesh, "is_running", False):
+            return f"  🕸️ UziMesh: {mesh.node_name} (Offline)"
+        peers = mesh.get_peers()
+        n = len(peers)
+        peer_word = "peer" if n == 1 else "peers"
+        return f"  🕸️ UziMesh: {mesh.node_name} ({n} {peer_word})"
+
+    def _is_autopilot_enabled(self) -> bool:
+        if self.session_manager:
+            sessions = getattr(self.session_manager, "_sessions", {})
+            if sessions:
+                return bool(list(sessions.values())[-1].autopilot)
+        try:
+            from .config import AUTOPILOT_DEFAULT
+            return bool(AUTOPILOT_DEFAULT)
+        except Exception:
+            return True
+
+    def interrupt_current_task(self) -> None:
+        """Interrupt any active agent turn, terminal command, or UziMesh job."""
+        logger.info("Windows tray clicked: Interrupt running task")
+        if self.session_manager:
+            sessions = getattr(self.session_manager, "_sessions", {})
+            for session in sessions.values():
+                for runner in (getattr(session, "terminal_runner", None), getattr(session, "runner", None)):
+                    if runner and getattr(runner, "is_running", False):
+                        try:
+                            proc = getattr(runner, "_current_process", None)
+                            if proc and proc.returncode is None:
+                                runner._is_cancelled = True
+                                proc.terminate()
+                        except Exception as e:
+                            logger.error("Failed to interrupt runner from Windows tray: %s", e)
+
+        mesh = self._get_mesh_service()
+        if mesh and getattr(mesh, "is_running", False):
+            for job in mesh.get_active_jobs():
+                try:
+                    job.status = "cancelled"
+                    job.error = "Cancelled from Windows system tray"
+                    proc = getattr(job.runner, "_current_process", None) if job.runner else None
+                    if proc and proc.returncode is None:
+                        job.runner._is_cancelled = True
+                        proc.terminate()
+                except Exception as e:
+                    logger.error("Failed to cancel mesh job %s from Windows tray: %s", job.job_id, e)
+
+        self.trigger_update()
+
+    def reset_current_session(self) -> None:
+        """Reset conversation context for active sessions."""
+        logger.info("Windows tray clicked: Start fresh conversation")
+        if self.session_manager:
+            sessions = getattr(self.session_manager, "_sessions", {})
+            for session in sessions.values():
+                session.reset_conversation()
+                try:
+                    self.session_manager.save_session(session)
+                except Exception:
+                    pass
+        self.trigger_update()
+
+    def toggle_autopilot(self) -> None:
+        """Toggle autopilot (--dangerously-skip-permissions) across active sessions."""
+        new_state = not self._is_autopilot_enabled()
+        logger.info("Windows tray clicked: Toggle Autopilot -> %s", new_state)
+        if self.session_manager:
+            sessions = getattr(self.session_manager, "_sessions", {})
+            for session in sessions.values():
+                session.autopilot = new_state
+                try:
+                    self.session_manager.save_session(session)
+                except Exception:
+                    pass
+        self.trigger_update()
+
+    def _request_main_shutdown(self, failsafe_seconds: float = 4.0) -> None:
+        """Signal the main thread to shut down gracefully, with a hard-exit failsafe."""
+        import _thread
+
+        def _failsafe():
+            time.sleep(failsafe_seconds)
+            os._exit(0)
+
+        threading.Thread(target=_failsafe, name="UziClawExitFailsafe", daemon=True).start()
+        _thread.interrupt_main()
+
+    def restart_app(self) -> None:
+        """Cleanly stop the tray icon, schedule a detached restart, and exit this instance."""
+        logger.info("Restart requested from Windows system tray.")
+        self.stop()
+        try:
+            spawn_windows_delayed_restart(delay_seconds=2.0)
+        except Exception as e:
+            logger.error("Failed to spawn Windows restart process: %s", e)
+        self._request_main_shutdown()
+
+    def quit_app(self) -> None:
+        """Cleanly stop the tray icon and exit UziClaw."""
+        logger.info("Exit requested from Windows system tray.")
+        self.stop()
+        self._request_main_shutdown()
+
+    def _build_menu(self):
+        return pystray.Menu(
+            pystray.MenuItem("🦀 UziClaw", None, enabled=False),
+            pystray.MenuItem(lambda item: self._get_status_label(), None, enabled=False),
+            pystray.MenuItem(
+                lambda item: self._get_mesh_label(),
+                None,
+                enabled=False,
+                visible=lambda item: self._is_mesh_enabled(),
+            ),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
+                "🛑 Interrupt Running Task",
+                lambda icon, item: self.interrupt_current_task(),
+                visible=lambda item: self.get_activity_status()[0],
+            ),
+            pystray.MenuItem(
+                "🆕 Start Fresh Conversation",
+                lambda icon, item: self.reset_current_session(),
+            ),
+            pystray.MenuItem(
+                "🤖 Autopilot (Auto-Approve)",
+                lambda icon, item: self.toggle_autopilot(),
+                checked=lambda item: self._is_autopilot_enabled(),
+            ),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
+                "📋 View Live Logs",
+                lambda icon, item: open_windows_logs(),
+            ),
+            pystray.MenuItem(
+                "🕸️ Check UziMesh Peers",
+                lambda icon, item: open_windows_mesh_peers(),
+                visible=lambda item: self._is_mesh_enabled(),
+            ),
+            pystray.MenuItem(
+                "⚙️ Edit Configuration (.env)",
+                lambda icon, item: open_windows_config(),
+            ),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
+                "🔄 Restart UziClaw",
+                lambda icon, item: self.restart_app(),
+            ),
+            pystray.MenuItem(
+                "⏹️ Quit & Stop UziClaw",
+                lambda icon, item: self.quit_app(),
+            ),
+        )
 
     def start(self) -> bool:
         """Start the system tray icon detached on its own thread."""
@@ -630,50 +911,34 @@ class WindowsTrayManager:
         if self._is_running:
             return True
 
-        from .config import DEFAULT_WORKSPACE, AGY_BRAIN_DIR
-
-        image = generate_tray_icon(64)
-        if not image:
+        self._idle_image = generate_tray_icon(64, active=False)
+        self._active_image = generate_tray_icon(64, active=True) or self._idle_image
+        if not self._idle_image:
             return False
-
-        def open_path(path_target: Path):
-            def handler(icon, item):
-                try:
-                    if sys.platform == "win32":
-                        os.startfile(str(path_target))
-                    elif sys.platform == "darwin":
-                        subprocess.Popen(["open", str(path_target)])
-                    else:
-                        subprocess.Popen(["xdg-open", str(path_target)])
-                except Exception as e:
-                    logger.error("Failed to open path %s: %s", path_target, e)
-            return handler
-
-        def on_exit(icon, item):
-            logger.info("Exit requested from Windows system tray.")
-            self.stop()
-            import _thread
-            _thread.interrupt_main()
-
-        menu_items = [
-            pystray.MenuItem("🦀 UziClaw: Active", None, enabled=False),
-            pystray.Menu.SEPARATOR,
-            pystray.MenuItem("📁 Open Working Folder", open_path(Path(DEFAULT_WORKSPACE))),
-            pystray.MenuItem("📂 Open Project Folder", open_path(PROJECT_ROOT)),
-            pystray.MenuItem("🧠 Open Antigravity Brain", open_path(AGY_BRAIN_DIR)),
-            pystray.Menu.SEPARATOR,
-            pystray.MenuItem("❌ Quit & Stop UziClaw", on_exit),
-        ]
 
         try:
             self._icon = pystray.Icon(
                 name="UziClaw",
-                icon=image,
-                title="UziClaw (Running)",
-                menu=pystray.Menu(*menu_items),
+                icon=self._idle_image,
+                title="UziClaw: Online",
+                menu=self._build_menu(),
             )
-            self._icon.run_detached()
+            ready_event = threading.Event()
+
+            def _setup(icon):
+                icon.visible = True
+                ready_event.set()
+
+            thread = threading.Thread(
+                target=self._icon.run,
+                kwargs={"setup": _setup},
+                name="UziClawWindowsTray",
+                daemon=True,
+            )
+            thread.start()
+            ready_event.wait(timeout=2.0)
             self._is_running = True
+            self._last_active = False
             logger.info("UziClaw Windows system tray icon started successfully.")
             return True
         except Exception as e:
@@ -689,8 +954,20 @@ class WindowsTrayManager:
                 pass
 
     def trigger_update(self) -> None:
-        """Trigger update on Windows tray if needed."""
-        pass
+        """Refresh Windows tray icon image, tooltip, and menu state."""
+        if not self._icon or not self._is_running:
+            return
+        try:
+            is_running, desc = self.get_activity_status()
+            if is_running != self._last_active:
+                self._last_active = is_running
+                target_img = self._active_image if is_running else self._idle_image
+                if target_img is not None:
+                    self._icon.icon = target_img
+            self._icon.title = f"UziClaw: {desc}"
+            self._icon.update_menu()
+        except Exception as e:
+            logger.debug("Failed to refresh Windows tray state: %s", e)
 
     def stop(self) -> None:
         """Stop and remove the tray icon."""
@@ -702,6 +979,7 @@ class WindowsTrayManager:
             finally:
                 self._icon = None
                 self._is_running = False
+                self._last_active = None
                 logger.info("Windows system tray icon stopped.")
 
 
