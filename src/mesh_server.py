@@ -3,18 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import hmac
 import html
-import ipaddress
 import json
 import logging
 import os
 import platform
-import secrets
 import socket
-import struct
-import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -38,6 +32,7 @@ from .config import (
     MESH_DISCOVERY_INTERVAL,
     MESH_DISCOVERY_PORT,
     MESH_ENABLED,
+    MESH_MAX_CONCURRENT_JOBS,
     MESH_MAX_HOPS,
     MESH_NODE_DESC,
     MESH_NODE_NAME,
@@ -49,333 +44,34 @@ from .config import (
     MESH_TOKEN,
 )
 from .formatters import safe_edit, safe_send
+from .mesh_crypto import (
+    DISCOVERY_VERSION,
+    NetworkType,
+    PeerInfo,
+    build_hmac_headers,
+    build_response_hmac_signature,
+    get_lan_broadcast_targets,
+    get_local_lan_ips,
+    get_primary_lan_ip,
+    is_ip_allowed,
+    load_static_peers as _load_static_peers_from_file,
+    normalize_ip_str,
+    parse_allowed_subnets,
+    sign_discovery_payload,
+    verify_discovery_payload,
+    verify_hmac_headers,
+    verify_response_hmac_headers,
+)
 
 logger = logging.getLogger(__name__)
 
-NetworkType = ipaddress.IPv4Network | ipaddress.IPv6Network
-DISCOVERY_VERSION = 1
 MAX_STORED_JOBS = 100
+_LAN_NET_CACHE_TTL = 60.0
 
 
-# ---------------------------------------------------------------------------
-# Security & Discovery Signing Helpers
-# ---------------------------------------------------------------------------
-
-def parse_allowed_subnets(subnets: list[str]) -> list[NetworkType]:
-    """Parse CIDR strings into ip_network objects, ignoring invalid entries."""
-    parsed: list[NetworkType] = []
-    for raw in subnets:
-        entry = (raw or "").strip()
-        if not entry:
-            continue
-        try:
-            parsed.append(ipaddress.ip_network(entry, strict=False))
-        except ValueError:
-            logger.warning("Ignoring invalid MESH_ALLOWED_SUBNETS entry: %r", entry)
-    return parsed
-
-
-def normalize_ip_str(raw_ip: Optional[str]) -> Optional[str]:
-    """Normalize an IP string (strip %zone, unwrap IPv4-mapped IPv6) or return None if invalid."""
-    if not raw_ip or not isinstance(raw_ip, str):
-        return None
-    cleaned = raw_ip.strip().split("%", 1)[0]
-    if not cleaned:
-        return None
-    try:
-        addr = ipaddress.ip_address(cleaned)
-        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
-            addr = addr.ipv4_mapped
-        return str(addr)
-    except ValueError:
-        return None
-
-
-def is_ip_allowed(remote_ip: Optional[str], allowed_networks: list[NetworkType]) -> bool:
-    """Return True if remote_ip falls inside at least one allowed subnet."""
-    norm = normalize_ip_str(remote_ip)
-    if not norm or not allowed_networks:
-        return False
-    addr = ipaddress.ip_address(norm)
-    return any(addr in net for net in allowed_networks)
-
-
-def build_hmac_headers(
-    method: str,
-    path_qs: str,
-    body: bytes = b"",
-    token: str = "",
-    timestamp: Optional[int] = None,
-    nonce: Optional[str] = None,
-) -> dict[str, str]:
-    """Build per-request HMAC-SHA256 auth headers so MESH_TOKEN never travels over the network."""
-    ts = str(int(time.time()) if timestamp is None else int(timestamp))
-    nc = nonce if nonce is not None else secrets.token_hex(8)
-    body_hash = hashlib.sha256(body).hexdigest()
-    canonical = f"{method.upper()}\n{path_qs}\n{ts}\n{nc}\n{body_hash}".encode("utf-8")
-    sig = hmac.new(token.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
-    return {
-        "X-Mesh-Timestamp": ts,
-        "X-Mesh-Nonce": nc,
-        "X-Mesh-Signature": sig,
-    }
-
-
-def verify_hmac_headers(
-    method: str,
-    path_qs: str,
-    body: bytes,
-    headers: Any,
-    expected_token: str,
-    max_clock_skew: float = 60.0,
-    seen_nonces: Optional[dict[str, float]] = None,
-) -> bool:
-    """Verify per-request HMAC-SHA256 signature, timestamp window, and nonce replay protection."""
-    if not expected_token or not headers:
-        return False
-
-    ts_raw = headers.get("X-Mesh-Timestamp")
-    nonce = headers.get("X-Mesh-Nonce")
-    supplied_sig = headers.get("X-Mesh-Signature")
-    if not ts_raw or not nonce or not supplied_sig:
-        return False
-    if not (8 <= len(nonce) <= 64):
-        return False
-
-    try:
-        ts_val = float(ts_raw)
-    except (TypeError, ValueError):
-        return False
-
-    now = time.time()
-    if abs(now - ts_val) > max_clock_skew:
-        return False
-
-    body_hash = hashlib.sha256(body).hexdigest()
-    canonical = f"{method.upper()}\n{path_qs}\n{ts_raw}\n{nonce}\n{body_hash}".encode("utf-8")
-    expected_sig = hmac.new(expected_token.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(supplied_sig, expected_sig):
-        return False
-
-    if seen_nonces is not None:
-        # Prune expired nonces
-        expired = [k for k, seen_at in seen_nonces.items() if now - seen_at > max_clock_skew * 2]
-        for k in expired:
-            seen_nonces.pop(k, None)
-        if nonce in seen_nonces:
-            return False
-        seen_nonces[nonce] = now
-
-    return True
-
-
-def build_response_hmac_signature(
-    method: str,
-    path_qs: str,
-    req_nonce: str,
-    status_code: int,
-    body: bytes = b"",
-    token: str = "",
-) -> str:
-    """Build HMAC-SHA256 signature for an HTTP response bound to the client's request nonce."""
-    body_hash = hashlib.sha256(body).hexdigest()
-    canonical = (
-        f"RESP\n{method.upper()}\n{path_qs}\n{req_nonce}\n{int(status_code)}\n{body_hash}"
-    ).encode("utf-8")
-    return hmac.new(token.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
-
-
-def verify_response_hmac_headers(
-    method: str,
-    path_qs: str,
-    req_nonce: str,
-    status_code: int,
-    body: bytes,
-    headers: Any,
-    expected_token: str,
-) -> bool:
-    """Verify server response HMAC-SHA256 signature bound to the request nonce."""
-    if not expected_token or not req_nonce or not headers:
-        return False
-    supplied_sig = headers.get("X-Mesh-Response-Signature")
-    if not supplied_sig or not isinstance(supplied_sig, str):
-        return False
-    expected_sig = build_response_hmac_signature(
-        method=method,
-        path_qs=path_qs,
-        req_nonce=req_nonce,
-        status_code=status_code,
-        body=body,
-        token=expected_token,
-    )
-    return hmac.compare_digest(supplied_sig, expected_sig)
-
-
-def sign_discovery_payload(payload: dict[str, Any], token: str) -> bytes:
-    """Serialize and HMAC-SHA256 sign a UDP discovery packet (token is never transmitted)."""
-    body = dict(payload)
-    body.setdefault("v", DISCOVERY_VERSION)
-    body.setdefault("ts", int(time.time()))
-    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    sig = hmac.new(token.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
-    envelope = {"payload": body, "sig": sig}
-    return json.dumps(envelope, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-
-
-def verify_discovery_payload(
-    raw: bytes,
-    token: str,
-    max_clock_skew: float = 60.0,
-    sender_ip: Optional[str] = None,
-) -> Optional[dict[str, Any]]:
-    """Verify HMAC signature, timestamp window, and optional sender IP binding of a UDP discovery packet."""
-    if not token or not raw or len(raw) > 4096:
-        return None
-    try:
-        envelope = json.loads(raw.decode("utf-8"))
-        if not isinstance(envelope, dict):
-            return None
-        payload = envelope.get("payload")
-        sig = envelope.get("sig")
-        if not isinstance(payload, dict) or not isinstance(sig, str):
-            return None
-        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        expected_sig = hmac.new(token.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(sig, expected_sig):
-            return None
-        ts = payload.get("ts")
-        if not isinstance(ts, (int, float)):
-            return None
-        if abs(time.time() - float(ts)) > max_clock_skew:
-            return None
-
-        # Enforce sender IP binding for announce packets to prevent cross-IP UDP broadcast replay
-        if sender_ip is not None and payload.get("type") == "announce":
-            norm_sender = normalize_ip_str(sender_ip)
-            if not norm_sender:
-                return None
-            raw_ips = payload.get("ips")
-            if not isinstance(raw_ips, list) or not raw_ips:
-                return None
-            declared_ips = {
-                norm for entry in raw_ips if isinstance(entry, str) and (norm := normalize_ip_str(entry))
-            }
-            if norm_sender not in declared_ips:
-                return None
-
-        return payload
-    except Exception:
-        return None
-
-
-def get_primary_lan_ip() -> Optional[str]:
-    """Best-effort detection of this machine's primary LAN IPv4 address without sending traffic."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        sock.connect(("10.255.255.255", 1))
-        ip = sock.getsockname()[0]
-        if ip and not ip.startswith("127."):
-            return ip
-    except Exception:
-        pass
-    finally:
-        sock.close()
-    return None
-
-
-def get_local_lan_ips(allowed_networks: Optional[list[NetworkType]] = None) -> list[str]:
-    """Dynamically enumerate this host's active non-loopback LAN IPv4 addresses (Linux + Windows)."""
-    candidates: set[str] = set()
-
-    primary = get_primary_lan_ip()
-    if primary:
-        candidates.add(primary)
-
-    # Linux: enumerate all UP interfaces via SIOCGIFADDR (covers multi-NIC Ethernet + Wi-Fi without extra deps)
-    if sys.platform.startswith("linux"):
-        try:
-            import fcntl
-
-            siocgifaddr = 0x8915
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                for _, ifname in socket.if_nameindex():
-                    try:
-                        ifreq = struct.pack("256s", ifname.encode("utf-8")[:15])
-                        res = fcntl.ioctl(sock.fileno(), siocgifaddr, ifreq)
-                        ip_str = socket.inet_ntoa(res[20:24])
-                        if ip_str:
-                            candidates.add(ip_str)
-                    except OSError:
-                        continue
-        except Exception:
-            pass
-
-    # Cross-platform fallback (covers Windows multi-NIC hosts)
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            ip_str = info[4][0]
-            if ip_str:
-                candidates.add(ip_str)
-    except OSError:
-        pass
-
-    result: list[str] = []
-    for raw in sorted(candidates):
-        norm = normalize_ip_str(raw)
-        if not norm:
-            continue
-        addr = ipaddress.ip_address(norm)
-        if addr.is_loopback or addr.is_unspecified or addr.is_link_local:
-            continue
-        if allowed_networks and not is_ip_allowed(norm, allowed_networks):
-            continue
-        result.append(norm)
-    return result
-
-
-def get_lan_broadcast_targets() -> list[str]:
-    """Return UDP broadcast targets (global + primary /24 subnet broadcast for Windows compatibility)."""
-    targets = ["255.255.255.255"]
-    lan_ip = get_primary_lan_ip()
-    if lan_ip:
-        try:
-            net = ipaddress.IPv4Network(f"{lan_ip}/24", strict=False)
-            bcast = str(net.broadcast_address)
-            if bcast not in targets:
-                targets.append(bcast)
-        except ValueError:
-            pass
-    return targets
-
-
-# ---------------------------------------------------------------------------
-# Data Models
-# ---------------------------------------------------------------------------
-
-@dataclass
-class PeerInfo:
-    name: str
-    url: str
-    os: str = ""
-    desc: str = ""
-    source: str = "discovered"  # "discovered" | "static"
-    last_seen: float = 0.0
-    ip: Optional[str] = None
-    port: int = 8765
-
-    def to_dict(self) -> dict[str, Any]:
-        age = round(max(0.0, time.time() - self.last_seen), 1) if self.last_seen else None
-        return {
-            "name": self.name,
-            "url": self.url,
-            "os": self.os,
-            "desc": self.desc,
-            "source": self.source,
-            "last_seen": self.last_seen,
-            "online_age_seconds": age,
-            "ip": self.ip,
-            "port": self.port,
-        }
+def load_static_peers(peers_file: Path = MESH_PEERS_FILE) -> dict[str, PeerInfo]:
+    """Load optional static peer definitions from mesh_peers.json."""
+    return _load_static_peers_from_file(peers_file)
 
 
 @dataclass
@@ -411,38 +107,6 @@ class MeshJob:
             "created_at": self.created_at,
             "finished_at": self.finished_at,
         }
-
-
-def load_static_peers(peers_file: Path = MESH_PEERS_FILE) -> dict[str, PeerInfo]:
-    """Load optional static peer definitions from mesh_peers.json."""
-    if not peers_file.exists():
-        return {}
-    try:
-        raw = json.loads(peers_file.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            return {}
-        peers: dict[str, PeerInfo] = {}
-        for name, info in raw.items():
-            if not isinstance(info, dict):
-                continue
-            url = str(info.get("url", "")).strip().rstrip("/")
-            if not url:
-                continue
-            norm = str(name).strip().lower()
-            if not norm:
-                continue
-            peers[norm] = PeerInfo(
-                name=norm,
-                url=url,
-                os=str(info.get("os", "")).strip(),
-                desc=str(info.get("desc", "")).strip(),
-                source="static",
-                last_seen=0.0,
-            )
-        return peers
-    except Exception as e:
-        logger.warning("Failed to load static mesh peers from %s: %s", peers_file, e)
-        return {}
 
 
 # ---------------------------------------------------------------------------
@@ -606,6 +270,7 @@ class MeshService:
         peers_file: Optional[Path] = None,
         peers_cache_file: Optional[Path] = None,
         runner_factory: Optional[Callable[[], AntigravityRunner]] = None,
+        max_concurrent_jobs: Optional[int] = None,
     ):
         self.enabled = MESH_ENABLED if enabled is None else enabled
         self.node_name = (MESH_NODE_NAME if node_name is None else node_name).strip().lower()
@@ -620,6 +285,9 @@ class MeshService:
             MESH_ALLOWED_SUBNETS if allowed_subnets is None else allowed_subnets
         )
         self.max_hops = max(1, MESH_MAX_HOPS if max_hops is None else max_hops)
+        self.max_concurrent_jobs = max(
+            1, MESH_MAX_CONCURRENT_JOBS if max_concurrent_jobs is None else max_concurrent_jobs
+        )
         self.notify_telegram = MESH_NOTIFY_TELEGRAM if notify_telegram is None else notify_telegram
         self.notify_chat_id = MESH_NOTIFY_CHAT_ID if notify_chat_id is None else notify_chat_id
         self.peers_file = MESH_PEERS_FILE if peers_file is None else peers_file
@@ -639,6 +307,39 @@ class MeshService:
         self._discovered_peers: dict[str, PeerInfo] = {}
         self._jobs: dict[str, MeshJob] = {}
         self._seen_nonces: dict[str, float] = {}
+        self._job_semaphore: Optional[asyncio.Semaphore] = None
+        self._job_semaphore_loop: Optional[object] = None
+        self._cached_lan_ips: list[str] = []
+        self._cached_broadcast_targets: list[str] = []
+        self._lan_net_cache_ts: float = 0.0
+
+    def _get_job_semaphore(self) -> asyncio.Semaphore:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if self._job_semaphore is None or (loop is not None and self._job_semaphore_loop is not loop):
+            self._job_semaphore = asyncio.Semaphore(self.max_concurrent_jobs)
+            self._job_semaphore_loop = loop
+        return self._job_semaphore
+
+    def _refresh_lan_network_info_sync(self) -> tuple[list[str], list[str]]:
+        ips = get_local_lan_ips(self.allowed_networks)
+        primary = ips[0] if ips else get_primary_lan_ip()
+        targets = get_lan_broadcast_targets(primary_ip=primary)
+        return ips, targets
+
+    async def _refresh_lan_network_cache(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and self._cached_lan_ips and (now - self._lan_net_cache_ts) < _LAN_NET_CACHE_TTL:
+            return
+        try:
+            ips, targets = await asyncio.to_thread(self._refresh_lan_network_info_sync)
+            self._cached_lan_ips = ips
+            self._cached_broadcast_targets = targets
+            self._lan_net_cache_ts = time.monotonic()
+        except Exception as e:
+            logger.debug("Failed refreshing LAN network info: %s", e)
 
     @property
     def is_running(self) -> bool:
@@ -776,6 +477,7 @@ class MeshService:
             logger.warning("Failed to initialize UziMesh UDP discovery: %s", e)
 
     def _build_announce_packet(self) -> bytes:
+        ips = self._cached_lan_ips or get_local_lan_ips(self.allowed_networks)
         return sign_discovery_payload(
             {
                 "type": "announce",
@@ -783,7 +485,7 @@ class MeshService:
                 "port": self.port,
                 "os": self.os_name,
                 "desc": self.node_desc,
-                "ips": get_local_lan_ips(self.allowed_networks),
+                "ips": ips,
             },
             self.token,
         )
@@ -800,13 +502,16 @@ class MeshService:
     def _broadcast_packet(self, packet: bytes) -> None:
         if not self._discovery_transport or self._discovery_transport.is_closing():
             return
-        for target in get_lan_broadcast_targets():
+        targets = self._cached_broadcast_targets or get_lan_broadcast_targets()
+        for target in targets:
             try:
                 self._discovery_transport.sendto(packet, (target, self.discovery_port))
             except OSError as e:
                 logger.debug("UDP broadcast to %s:%d failed: %s", target, self.discovery_port, e)
 
     async def _beacon_loop(self) -> None:
+        # Populate LAN IPs / broadcast targets off the event loop before initial broadcast
+        await self._refresh_lan_network_cache(force=True)
         # Send immediate probe + announce on startup so peers appear right away
         self._broadcast_packet(self._build_probe_packet())
         self._broadcast_packet(self._build_announce_packet())
@@ -815,6 +520,7 @@ class MeshService:
                 await asyncio.sleep(self.discovery_interval)
                 if not self._running:
                     break
+                await self._refresh_lan_network_cache(force=False)
                 self._prune_stale_peers()
                 self._broadcast_packet(self._build_announce_packet())
             except asyncio.CancelledError:
@@ -932,7 +638,14 @@ class MeshService:
             }
             tmp_path = self.peers_cache_file.with_suffix(".tmp")
             tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp_path, self.peers_cache_file)
+            for attempt in range(3):
+                try:
+                    os.replace(tmp_path, self.peers_cache_file)
+                    break
+                except PermissionError:
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.03 * (attempt + 1))
         except Exception as e:
             logger.debug("Failed to write mesh peers cache: %s", e)
 
@@ -1235,45 +948,54 @@ class MeshService:
             except Exception as e:
                 logger.debug("Failed to update mesh finish notification: %s", e)
 
+    def _notify_tray(self) -> None:
+        try:
+            from .tray import notify_tray_state_changed
+            notify_tray_state_changed()
+        except Exception:
+            pass
+
     async def _execute_job(self, job: MeshJob) -> None:
         runner = self.runner_factory()
         job.runner = runner
+        self._notify_tray()
 
-        await self._notify_job_started(job)
-
-        # In case it was cancelled while sending notification
-        if job.status == "cancelled":
-            job.finished_at = time.time()
-            job.done_event.set()
-            await self._notify_job_finished(job)
-            return
-
-        full_prompt = self._build_mesh_prompt(job)
         try:
-            result = await runner.run(
-                prompt=full_prompt,
-                conversation_id=job.conversation_id,
-                cwd=job.cwd or DEFAULT_WORKSPACE,
-                autopilot=AUTOPILOT_DEFAULT,
-                mode=DEFAULT_MODE or None,
-                model=DEFAULT_MODEL or None,
-                effort=DEFAULT_EFFORT or None,
-            )
-            if job.status == "cancelled" or result.get("status") == "CANCELLED":
-                job.status = "cancelled"
-                job.error = result.get("error") or "Cancelled"
-            elif result.get("status") == "SUCCESS":
-                job.status = "done"
-                job.response = str(result.get("response") or "")
-                if result.get("conversation_id"):
-                    job.conversation_id = str(result["conversation_id"])
-            else:
-                job.status = "error"
-                job.error = str(result.get("error") or "Execution failed")
-                job.response = str(result.get("response") or "")
+            await self._notify_job_started(job)
+
+            # In case it was cancelled while sending notification
+            if job.status == "cancelled":
+                return
+
+            full_prompt = self._build_mesh_prompt(job)
+            sem = self._get_job_semaphore()
+            async with sem:
+                if job.status == "cancelled":
+                    return
+                result = await runner.run(
+                    prompt=full_prompt,
+                    conversation_id=job.conversation_id,
+                    cwd=job.cwd or DEFAULT_WORKSPACE,
+                    autopilot=AUTOPILOT_DEFAULT,
+                    mode=DEFAULT_MODE or None,
+                    model=DEFAULT_MODEL or None,
+                    effort=DEFAULT_EFFORT or None,
+                )
+                if job.status == "cancelled" or result.get("status") == "CANCELLED":
+                    job.status = "cancelled"
+                    job.error = result.get("error") or "Cancelled"
+                elif result.get("status") == "SUCCESS":
+                    job.status = "done"
+                    job.response = str(result.get("response") or "")
+                    if result.get("conversation_id"):
+                        job.conversation_id = str(result["conversation_id"])
+                else:
+                    job.status = "error"
+                    job.error = str(result.get("error") or "Execution failed")
+                    job.response = str(result.get("response") or "")
         except asyncio.CancelledError:
             job.status = "cancelled"
-            job.error = "Cancelled"
+            job.error = job.error or "Cancelled"
         except Exception as e:
             logger.error("UziMesh job %s failed: %s", job.job_id, e, exc_info=True)
             job.status = "error"
@@ -1281,6 +1003,7 @@ class MeshService:
         finally:
             job.finished_at = time.time()
             job.done_event.set()
+            self._notify_tray()
             await self._notify_job_finished(job)
 
     async def cancel_job(self, job_id: str) -> Optional[bool]:

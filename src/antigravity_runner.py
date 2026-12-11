@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import os
 import signal
 import subprocess
 import sys
@@ -13,6 +14,47 @@ from .config import AGY_BIN_PATH
 
 logger = logging.getLogger(__name__)
 
+# Allow large single-line stream-json payloads (e.g. tool outputs) without hitting asyncio's 64 KiB cap
+SUBPROCESS_STREAM_LIMIT = 16 * 1024 * 1024
+
+
+async def _kill_process_tree(proc: asyncio.subprocess.Process, in_own_group: bool, force: bool = False) -> None:
+    """Terminate or kill a subprocess and (when spawned in its own group) its full child tree."""
+    if proc.returncode is not None:
+        return
+    if sys.platform == "win32":
+        if in_own_group:
+            try:
+                args = ["taskkill", "/PID", str(proc.pid), "/T"]
+                if force:
+                    args.append("/F")
+                killer = await asyncio.create_subprocess_exec(
+                    *args,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                await asyncio.wait_for(killer.wait(), timeout=5.0)
+                return
+            except Exception:
+                pass
+        try:
+            proc.kill() if force else proc.terminate()
+        except ProcessLookupError:
+            pass
+    else:
+        sig = signal.SIGKILL if force else signal.SIGTERM
+        if in_own_group:
+            try:
+                os.killpg(proc.pid, sig)
+                return
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        try:
+            proc.kill() if force else proc.terminate()
+        except ProcessLookupError:
+            pass
+
 
 class AntigravityRunner:
     """Manages spawning and streaming interaction with agy CLI."""
@@ -20,6 +62,7 @@ class AntigravityRunner:
     def __init__(self, bin_path: str = AGY_BIN_PATH):
         self.bin_path = bin_path
         self._current_process: Optional[asyncio.subprocess.Process] = None
+        self._in_own_process_group: bool = False
         self._is_cancelled = False
 
     @property
@@ -43,7 +86,12 @@ class AntigravityRunner:
                 try:
                     proc.send_signal(signal.CTRL_BREAK_EVENT)
                 except Exception:
-                    proc.terminate()
+                    await _kill_process_tree(proc, self._in_own_process_group, force=False)
+            elif self._in_own_process_group:
+                try:
+                    os.killpg(proc.pid, signal.SIGINT)
+                except (ProcessLookupError, PermissionError, OSError):
+                    proc.send_signal(signal.SIGINT)
             else:
                 proc.send_signal(signal.SIGINT)
             for _ in range(6):
@@ -53,10 +101,7 @@ class AntigravityRunner:
 
             if proc.returncode is None:
                 logger.warning("Force terminating agy process PID %d after interrupt timeout", proc.pid)
-                try:
-                    proc.terminate()
-                except ProcessLookupError:
-                    pass
+                await _kill_process_tree(proc, self._in_own_process_group, force=True)
             return True
         except ProcessLookupError:
             return True
@@ -73,7 +118,7 @@ class AntigravityRunner:
         self._is_cancelled = True
         logger.info("Attempting to terminate running agy process PID %d", proc.pid)
         try:
-            proc.terminate()
+            await _kill_process_tree(proc, self._in_own_process_group, force=False)
             # Wait up to 3 seconds for graceful shutdown
             for _ in range(6):
                 if proc.returncode is not None or self._current_process is None:
@@ -82,10 +127,7 @@ class AntigravityRunner:
 
             if proc.returncode is None:
                 logger.warning("Force killing agy process PID %d", proc.pid)
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
+                await _kill_process_tree(proc, self._in_own_process_group, force=True)
             return True
         except ProcessLookupError:
             return True
@@ -139,19 +181,23 @@ class AntigravityRunner:
         stderr_lines: list[str] = []
 
         try:
-            extra_kwargs = {}
+            extra_kwargs: dict[str, Any] = {}
             if sys.platform == "win32":
                 extra_kwargs["creationflags"] = (
                     subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
                 )
+            else:
+                extra_kwargs["start_new_session"] = True
 
             self._current_process = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=work_dir,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                limit=SUBPROCESS_STREAM_LIMIT,
                 **extra_kwargs,
             )
+            self._in_own_process_group = True
 
             # Background task to capture stderr
             async def read_stderr():
@@ -288,6 +334,7 @@ class AntigravityRunner:
             }
         finally:
             self._current_process = None
+            self._in_own_process_group = False
 
 
 async def get_usage(bin_path: str = AGY_BIN_PATH) -> tuple[Optional[dict], Optional[str]]:
@@ -307,6 +354,7 @@ async def get_usage(bin_path: str = AGY_BIN_PATH) -> tuple[Optional[dict], Optio
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            limit=SUBPROCESS_STREAM_LIMIT,
             **extra_kwargs,
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30.0)

@@ -1232,6 +1232,37 @@ x < 10 && y > 20
 
         asyncio.run(run_test())
 
+    def test_live_status_tracker_rate_gating_and_bounded_buffers(self):
+        """Verify LiveStatusTracker skips build_dashboard_text when throttled and caps buffers."""
+        from unittest.mock import MagicMock, AsyncMock, patch
+
+        msg_mock = MagicMock()
+        msg_mock.edit_text = AsyncMock()
+        msg_mock.text = "Initial"
+        updater = RateLimitedMessageUpdater(msg_mock, min_interval=60.0)
+        tracker = LiveStatusTracker(updater)
+
+        async def run_test():
+            with patch.object(tracker, "build_dashboard_text", wraps=tracker.build_dashboard_text) as spy:
+                for i in range(50):
+                    await tracker.on_event("thought", f"thinking chunk {i} " + ("x" * 120) + "\n")
+                    await tracker.on_event("text_delta", f"delta {i} " + ("y" * 120))
+                # Since min_interval=60s has not elapsed, build_dashboard_text should never be called
+                self.assertEqual(spy.call_count, 0)
+            self.assertLessEqual(len("".join(tracker.accumulated_thought)), tracker._MAX_THOUGHT_CHARS * 2)
+            self.assertLessEqual(len("".join(tracker.accumulated_text)), tracker._MAX_TEXT_PREVIEW_CHARS * 2)
+
+        asyncio.run(run_test())
+
+    def test_device_stats_windows_power_struct_size(self):
+        """Verify Win32 SYSTEM_POWER_STATUS struct is full 12 bytes (no buffer overflow)."""
+        import ctypes
+        from src.device_stats import _SYSTEM_POWER_STATUS, format_device_stats
+
+        self.assertEqual(ctypes.sizeof(_SYSTEM_POWER_STATUS), 12)
+        out = format_device_stats()
+        self.assertIn("Device & System Stats", out)
+
 
 if __name__ == "__main__":
     unittest.main()

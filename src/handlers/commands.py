@@ -545,7 +545,7 @@ async def cmd_recent(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not msg:
         return
 
-    convs = session_manager.list_recent_conversations(limit=7)
+    convs = await asyncio.to_thread(session_manager.list_recent_conversations, 7)
     if not convs:
         await safe_reply(msg, "No recent conversations found in history.")
         return
@@ -593,7 +593,7 @@ async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         idx = int(raw_arg)
         recent_list = session.recent_conversations
         if not recent_list:
-            convs = session_manager.list_recent_conversations(limit=7)
+            convs = await asyncio.to_thread(session_manager.list_recent_conversations, 7)
             recent_list = [c["id"] for c in convs]
             session.recent_conversations = recent_list
 
@@ -613,7 +613,7 @@ async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
         # Check for prefix match in recent conversations if short ID was passed
         if len(clean_arg) >= 6 and len(clean_arg) < 36:
-            convs = session_manager.list_recent_conversations(limit=20)
+            convs = await asyncio.to_thread(session_manager.list_recent_conversations, 20)
             for c in convs:
                 if c["id"].lower().startswith(clean_arg.lower()):
                     cid = c["id"]
@@ -671,7 +671,7 @@ async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                     session_manager.save_session(topic_session)
 
     # Retrieve conversation turns for Option A history dump
-    turns = session_manager.get_conversation_turns(cid, max_turns=2)
+    turns = await asyncio.to_thread(session_manager.get_conversation_turns, cid, 2)
     running_tag = "\n⚡ *Nota:* Esta conversa está ativa/executando no PC." if session_manager.is_conversation_running(cid) else ""
     topic_mention = f"\n📌 *Tópico no grupo:* `{target_topic_id}`" if target_topic_id and not is_private else ""
     confirm_text = f"🔄 **Conversa conectada com sucesso!**\n`{cid}`{running_tag}{topic_mention}\nSua próxima mensagem continuará este contexto."
@@ -813,9 +813,15 @@ async def cmd_restart(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if sys.platform != "win32":
             subprocess.Popen(["systemctl", "--user", "restart", "uziclaw.service"])
         else:
-            cmd = [sys.executable, str(PROJECT_ROOT / "main.py")]
-            subprocess.Popen(cmd, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS)
-            sys.exit(0)
+            from ..tray import spawn_windows_delayed_restart, stop_tray, request_main_shutdown
+            stop_tray()
+            spawn_windows_delayed_restart(delay_seconds=2.0)
+            app = getattr(context, "application", None)
+            stop_running = getattr(app, "stop_running", None)
+            if callable(stop_running):
+                stop_running()
+            else:
+                request_main_shutdown()
 
     asyncio.create_task(_do_restart())
 
@@ -830,14 +836,25 @@ async def cmd_shutdown(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     user = update.effective_user
     user_str = f"id={user.id} (@{user.username})" if user else "unknown"
     logger.info("Shutdown requested by authorized user %s", user_str)
+    if sys.platform == "win32":
+        restart_hint = (
+            "Para iniciá-lo novamente, execute `start_bridge.bat` na máquina física:\n"
+            "```bat\n"
+            f"{PROJECT_ROOT / 'start_bridge.bat'}\n"
+            "```"
+        )
+    else:
+        restart_hint = (
+            "Para iniciá-lo novamente, execute manualmente no terminal da máquina física:\n"
+            "```bash\n"
+            "systemctl --user start uziclaw.service\n"
+            "```"
+        )
     await safe_reply(
         msg,
         "🛑 **Desligando UziClaw...**\n\n"
         "O serviço foi parado completamente e não responderá mais no Telegram.\n"
-        "Para iniciá-lo novamente, execute manualmente no terminal da máquina física:\n"
-        "```bash\n"
-        "systemctl --user start uziclaw.service\n"
-        "```",
+        f"{restart_hint}",
     )
 
     async def _do_shutdown():
@@ -845,7 +862,14 @@ async def cmd_shutdown(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         if sys.platform != "win32":
             subprocess.Popen(["systemctl", "--user", "stop", "uziclaw.service"])
         else:
-            sys.exit(0)
+            from ..tray import stop_tray, request_main_shutdown
+            stop_tray()
+            app = getattr(context, "application", None)
+            stop_running = getattr(app, "stop_running", None)
+            if callable(stop_running):
+                stop_running()
+            else:
+                request_main_shutdown()
 
     asyncio.create_task(_do_shutdown())
 

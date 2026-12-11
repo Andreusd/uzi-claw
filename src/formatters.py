@@ -30,18 +30,37 @@ VALID_TELEGRAM_TAGS = {
     "code", "pre", "blockquote", "tg-spoiler", "a", "tg-emoji", "span"
 }
 
+# Precompiled regex patterns for Markdown -> Telegram HTML conversion & sanitization
+_RE_HTML_TAG = re.compile(r"</?([a-zA-Z0-9_\-]+)(?:\s+[^>]*)?>")
+_RE_CODE_BLOCK = re.compile(r"```([a-zA-Z0-9_\-+]*)\n?(.*?)\n?```", re.DOTALL)
+_RE_INLINE_CODE = re.compile(r"`([^`\n]+)`")
+_RE_VALID_TELEGRAM_TAG = re.compile(
+    r"</?(?:" + "|".join(VALID_TELEGRAM_TAGS) + r")(?:\s+[a-zA-Z\-]+=\"[^\"]*\")*\s*/?>",
+    re.IGNORECASE,
+)
+_RE_HEADER = re.compile(r"^(#{1,6})\s+(.+)$", re.MULTILINE)
+_RE_HR = re.compile(r"^([-*_]){3,}\s*$", re.MULTILINE)
+_RE_BULLET = re.compile(r"^(\s*)[*+-]\s+", re.MULTILINE)
+_RE_BOLD_ITALIC = re.compile(r"\*\*\*([^\*\n]+?)\*\*\*")
+_RE_BOLD_STAR = re.compile(r"\*\*([^\*\n]+?)\*\*")
+_RE_BOLD_UNDER = re.compile(r"(?<!\w)__([^\n]+?)__(?!\w)")
+_RE_STRIKE = re.compile(r"~~([^~\n]+?)~~")
+_RE_LINK = re.compile(r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)")
+_RE_ITALIC_STAR = re.compile(r"(?<!\*)\*([^\*\s\n](?:[^\*\n]*?[^\*\s\n])?)\*(?!\*)")
+_RE_ITALIC_UNDER = re.compile(r"(?<![a-zA-Z0-9_])_([^_\s\n](?:[^_\n]*?[^_\s\n])?)_(?![a-zA-Z0-9_])")
+_RE_THOUGHT_CLEAN = re.compile(r"[*_`#]")
+
 
 def sanitize_and_balance_html(html_text: str) -> str:
     """
     Ensure all Telegram HTML tags are properly balanced and unclosed tags are closed.
     Discards orphaned closing tags to prevent entity parsing errors in Telegram.
     """
-    tag_pattern = re.compile(r"</?([a-zA-Z0-9_\-]+)(?:\s+[^>]*)?>")
     stack = []
     cleaned_parts = []
     last_idx = 0
 
-    for match in tag_pattern.finditer(html_text):
+    for match in _RE_HTML_TAG.finditer(html_text):
         tag_str = match.group(0)
         tag_name = match.group(1).lower()
         start, end = match.span()
@@ -92,7 +111,7 @@ def markdown_to_telegram_html(text: str) -> str:
         code_blocks.append(replacement)
         return f"\x00CB{len(code_blocks)-1}\x00"
 
-    text = re.sub(r"```([a-zA-Z0-9_\-+]*)\n?(.*?)\n?```", save_code_block, text, flags=re.DOTALL)
+    text = _RE_CODE_BLOCK.sub(save_code_block, text)
 
     # 2. Extract and protect inline code (`...`)
     inline_codes = []
@@ -102,19 +121,15 @@ def markdown_to_telegram_html(text: str) -> str:
         inline_codes.append(f"<code>{escaped_code}</code>")
         return f"\x00IC{len(inline_codes)-1}\x00"
 
-    text = re.sub(r"`([^`\n]+)`", save_inline_code, text)
+    text = _RE_INLINE_CODE.sub(save_inline_code, text)
 
     # 3. Protect any existing valid Telegram HTML tags
-    valid_tag_pattern = re.compile(
-        r"</?(?:" + "|".join(VALID_TELEGRAM_TAGS) + r")(?:\s+[a-zA-Z\-]+=\"[^\"]*\")*\s*/?>",
-        re.IGNORECASE
-    )
     valid_tags = []
     def save_valid_tag(m):
         valid_tags.append(m.group(0))
         return f"\x00TAG{len(valid_tags)-1}\x00"
 
-    text = valid_tag_pattern.sub(save_valid_tag, text)
+    text = _RE_VALID_TELEGRAM_TAG.sub(save_valid_tag, text)
 
     # Clean legacy backslash escapes from strings like \* or \_
     text = text.replace(r"\*", "*").replace(r"\_", "_").replace(r"\[", "[").replace(r"\]", "]").replace(r"\`", "`")
@@ -127,13 +142,13 @@ def markdown_to_telegram_html(text: str) -> str:
         text = text.replace(f"\x00TAG{i}\x00", tag)
 
     # 6. Headers: # Heading -> <b>Heading</b>
-    text = re.sub(r"^(#{1,6})\s+(.+)$", r"<b>\2</b>", text, flags=re.MULTILINE)
+    text = _RE_HEADER.sub(r"<b>\2</b>", text)
 
     # 7. Horizontal rules: ---, ***, ___
-    text = re.sub(r"^([-*_]){3,}\s*$", r"───────────────", text, flags=re.MULTILINE)
+    text = _RE_HR.sub(r"───────────────", text)
 
     # 8. Bullet list items: * item or - item -> • item
-    text = re.sub(r"^(\s*)[*+-]\s+", r"\1• ", text, flags=re.MULTILINE)
+    text = _RE_BULLET.sub(r"\1• ", text)
 
     # 9. Blockquotes: merge consecutive lines starting with &gt; into <blockquote>...</blockquote>
     lines = text.split("\n")
@@ -156,14 +171,14 @@ def markdown_to_telegram_html(text: str) -> str:
     text = "\n".join(out_lines)
 
     # 10. Bold & Italic: ***text***
-    text = re.sub(r"\*\*\*([^\*\n]+?)\*\*\*", r"<b><i>\1</i></b>", text)
+    text = _RE_BOLD_ITALIC.sub(r"<b><i>\1</i></b>", text)
 
     # 11. Bold: **text** and __text__
-    text = re.sub(r"\*\*([^\*\n]+?)\*\*", r"<b>\1</b>", text)
-    text = re.sub(r"(?<!\w)__([^\n]+?)__(?!\w)", r"<b>\1</b>", text)
+    text = _RE_BOLD_STAR.sub(r"<b>\1</b>", text)
+    text = _RE_BOLD_UNDER.sub(r"<b>\1</b>", text)
 
     # 12. Strikethrough: ~~text~~
-    text = re.sub(r"~~([^~\n]+?)~~", r"<s>\1</s>", text)
+    text = _RE_STRIKE.sub(r"<s>\1</s>", text)
 
     # 13. Links: [text](url)
     def replace_link(m):
@@ -171,11 +186,11 @@ def markdown_to_telegram_html(text: str) -> str:
         url = m.group(2)
         clean_url = html.escape(html.unescape(url), quote=True)
         return f'<a href="{clean_url}">{link_text}</a>'
-    text = re.sub(r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)", replace_link, text)
+    text = _RE_LINK.sub(replace_link, text)
 
     # 14. Italic: *text* and _text_
-    text = re.sub(r"(?<!\*)\*([^\*\s\n](?:[^\*\n]*?[^\*\s\n])?)\*(?!\*)", r"<i>\1</i>", text)
-    text = re.sub(r"(?<![a-zA-Z0-9_])_([^_\s\n](?:[^_\n]*?[^_\s\n])?)_(?![a-zA-Z0-9_])", r"<i>\1</i>", text)
+    text = _RE_ITALIC_STAR.sub(r"<i>\1</i>", text)
+    text = _RE_ITALIC_UNDER.sub(r"<i>\1</i>", text)
 
     # 15. Restore inline code and code blocks
     for i, ic in enumerate(inline_codes):
@@ -482,6 +497,10 @@ class RateLimitedMessageUpdater:
         self.last_text = message.text or ""
         self._lock = asyncio.Lock()
 
+    def can_update(self) -> bool:
+        """Cheap non-blocking check whether min_interval has elapsed since the last edit."""
+        return (time.time() - self.last_update_time) >= self.min_interval
+
     async def update(
         self,
         text: str,
@@ -621,6 +640,9 @@ class LiveStatusTracker:
     - Text preview when final response starts streaming
     """
 
+    _MAX_THOUGHT_CHARS = 2000
+    _MAX_TEXT_PREVIEW_CHARS = 2400
+
     def __init__(self, updater: RateLimitedMessageUpdater, max_history: int = 3, header: Optional[str] = None):
         self.updater = updater
         self.max_history = max_history
@@ -629,7 +651,23 @@ class LiveStatusTracker:
         self.current_tool_desc: Optional[str] = None
         self.current_tool_name: Optional[str] = None
         self.accumulated_thought: list[str] = []
+        self._thought_len: int = 0
         self.accumulated_text: list[str] = []
+        self._text_len: int = 0
+
+    def _append_bounded(self, buf: list[str], cur_len: int, chunk: str, max_chars: int) -> int:
+        buf.append(chunk)
+        cur_len += len(chunk)
+        if cur_len > max_chars * 2:
+            tail = "".join(buf)[-max_chars:]
+            buf.clear()
+            buf.append(tail)
+            cur_len = len(tail)
+        return cur_len
+
+    def _can_push_update(self) -> bool:
+        fn = getattr(self.updater, "can_update", None)
+        return bool(fn()) if callable(fn) else True
 
     def _get_thought_snippet(self, max_chars: int = 140) -> str:
         """Extract the most recent thought snippet."""
@@ -642,7 +680,7 @@ class LiveStatusTracker:
         if not lines:
             return ""
         last_line = lines[-1]
-        last_line = re.sub(r"[*_`#]", "", last_line).strip()
+        last_line = _RE_THOUGHT_CLEAN.sub("", last_line).strip()
         if len(last_line) > max_chars:
             last_line = "..." + last_line[-max_chars:]
         return last_line
@@ -684,7 +722,8 @@ class LiveStatusTracker:
             params = data.get("parameters", {}) if isinstance(data, dict) else {}
             self.current_tool_name = tname
             self.current_tool_desc = format_tool_description(tname, params)
-            await self.updater.update(self.build_dashboard_text())
+            if self._can_push_update():
+                await self.updater.update(self.build_dashboard_text())
 
         elif event_type == "tool_done":
             if self.current_tool_desc:
@@ -695,18 +734,23 @@ class LiveStatusTracker:
                         self.history.pop(0)
             self.current_tool_name = None
             self.current_tool_desc = None
-            await self.updater.update(self.build_dashboard_text())
+            if self._can_push_update():
+                await self.updater.update(self.build_dashboard_text())
 
         elif event_type == "thought":
             if isinstance(data, str) and data:
-                self.accumulated_thought.append(data)
-                if not self.current_tool_desc:
+                self._thought_len = self._append_bounded(
+                    self.accumulated_thought, self._thought_len, data, self._MAX_THOUGHT_CHARS
+                )
+                if not self.current_tool_desc and self._can_push_update():
                     await self.updater.update(self.build_dashboard_text())
 
         elif event_type == "text_delta":
             if isinstance(data, str) and data:
-                self.accumulated_text.append(data)
-                if not self.current_tool_desc:
+                self._text_len = self._append_bounded(
+                    self.accumulated_text, self._text_len, data, self._MAX_TEXT_PREVIEW_CHARS
+                )
+                if not self.current_tool_desc and self._can_push_update():
                     await self.updater.update(self.build_dashboard_text())
 
 

@@ -96,6 +96,7 @@ _raw_mesh_subnets = os.getenv(
 )
 MESH_ALLOWED_SUBNETS: list[str] = [s.strip() for s in _raw_mesh_subnets.split(",") if s.strip()]
 MESH_MAX_HOPS = max(1, int(os.getenv("MESH_MAX_HOPS", "3")))
+MESH_MAX_CONCURRENT_JOBS = max(1, int(os.getenv("MESH_MAX_CONCURRENT_JOBS", "3")))
 MESH_NOTIFY_TELEGRAM = os.getenv("MESH_NOTIFY_TELEGRAM", "true").lower() in ("true", "1", "yes")
 _mesh_notify_chat_str = os.getenv("MESH_NOTIFY_CHAT_ID", "").strip()
 try:

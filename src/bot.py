@@ -1,5 +1,6 @@
 """Telegram bot handlers, orchestration, and application setup for UziClaw."""
 
+import asyncio
 import logging
 import sys
 from telegram import (
@@ -90,7 +91,14 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
 async def post_init(app: Application) -> None:
     """Register command autosuggestions scoped strictly to authorized users, clean media, and start scheduler."""
     try:
-        cleanup_old_media()
+        from .tray import set_tray_event_loop, set_tray_application
+        set_tray_event_loop(asyncio.get_running_loop())
+        set_tray_application(app)
+    except Exception as e:
+        logger.debug("Failed to register tray event loop/application: %s", e)
+
+    try:
+        await asyncio.to_thread(cleanup_old_media)
     except Exception as e:
         logger.debug("Failed initial media cleanup: %s", e)
 
@@ -126,7 +134,9 @@ async def post_shutdown(app: Application) -> None:
     """Graceful shutdown hook for UziClaw bot."""
     logger.info("Executing post_shutdown cleanup...")
     try:
-        from .tray import stop_tray
+        from .tray import stop_tray, set_tray_event_loop, set_tray_application
+        set_tray_event_loop(None)
+        set_tray_application(None)
         stop_tray()
     except Exception as e:
         logger.debug("Error stopping tray in post_shutdown: %s", e)

@@ -2,13 +2,14 @@
 
 import asyncio
 import logging
+import platform
 import re
 from pathlib import Path
 from typing import Optional, Any
 from telegram import Update, Message
 from telegram.ext import ContextTypes
 
-from ..config import INJECT_TELEGRAM_CONTEXT, MEDIA_DIR, FORUM_GROUP_ID
+from ..config import INJECT_TELEGRAM_CONTEXT, MEDIA_DIR, FORUM_GROUP_ID, DEFAULT_SHELL
 from ..auth import restricted
 from ..session_manager import session_manager
 from ..mesh_server import mesh_service
@@ -96,9 +97,12 @@ def build_prompt_with_context(
             f"To delegate a task or ask another machine's UziClaw agent run: "
             f"'python -m src.mesh_helper ask --to <peer> --prompt \"<task>\"'."
         )
+    host_os = platform.system() or "local"
+    if host_os == "Darwin":
+        host_os = "macOS"
     context_prefix = (
         f"[Context: You are UziClaw, an autonomous personal AI assistant powered by Antigravity, "
-        f"running locally on the user's Linux machine and communicating via Telegram with {user_identifier}. "
+        f"running locally on the user's {host_os} machine and communicating via Telegram with {user_identifier}. "
         f"Keep responses clear, concise, and mobile-friendly where appropriate. "
         f"Avoid expecting interactive terminal input.{schedule_hint}{media_hint}{mesh_hint}]\n\n"
     )
@@ -306,7 +310,7 @@ async def cmd_terminal(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if session.terminal_mode:
         text = (
             "💻 **Terminal Mode Activated**\n\n"
-            "Every message you send will be executed directly in the shell (`bash`), with **no LLM involved**.\n\n"
+            f"Every message you send will be executed directly in the shell (`{DEFAULT_SHELL}`), with **no LLM involved**.\n\n"
             f"• **Working Directory:** `{session.cwd}`\n"
             "• **Exit:** Send `/terminal` or `exit` to return to LLM mode."
         )

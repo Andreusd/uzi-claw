@@ -578,3 +578,70 @@ def test_mesh_telegram_notifications_do_not_truncate_and_chunk_long_messages(tmp
             await svc.stop()
 
     asyncio.run(_scenario())
+
+
+def test_mesh_concurrency_semaphore_and_queued_cancellation(tmp_path: Path):
+    async def _scenario():
+        active_now = 0
+        max_active = 0
+
+        class CountingRunner(FakeRunner):
+            async def run(self, prompt: str, conversation_id=None, **kwargs):
+                nonlocal active_now, max_active
+                active_now += 1
+                max_active = max(max_active, active_now)
+                try:
+                    return await super().run(prompt, conversation_id=conversation_id, **kwargs)
+                finally:
+                    active_now -= 1
+
+        svc = MeshService(
+            enabled=True,
+            node_name="desktop",
+            token="tok-sem",
+            bind_host="127.0.0.1",
+            port=0,
+            discovery_enabled=False,
+            allowed_subnets=["127.0.0.1/32"],
+            notify_telegram=False,
+            peers_file=tmp_path / "none.json",
+            peers_cache_file=tmp_path / "cache.json",
+            runner_factory=lambda: CountingRunner(delay=0.25, response="ok"),
+            max_concurrent_jobs=1,
+        )
+        await svc.start()
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                async def _submit(p: str):
+                    raw = json.dumps(
+                        {"from_node": "fedora", "prompt": p, "hop": 1, "wait_seconds": 0},
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                    hdrs = build_hmac_headers("POST", "/v1/tasks", raw, "tok-sem")
+                    hdrs["Content-Type"] = "application/json"
+                    r = await client.post(f"http://127.0.0.1:{svc.port}/v1/tasks", headers=hdrs, content=raw)
+                    assert r.status_code == 202
+                    return r.json()["job_id"]
+
+                j1 = await _submit("job 1")
+                j2 = await _submit("job 2")
+                j3 = await _submit("job 3")
+
+                await asyncio.sleep(0.05)
+                assert max_active == 1
+
+                # Cancel j3 while queued behind semaphore
+                cancelled = await svc.cancel_job(j3)
+                assert cancelled is True
+                await asyncio.wait_for(svc._jobs[j3].done_event.wait(), timeout=2.0)
+                assert svc._jobs[j3].status == "cancelled"
+
+                await asyncio.wait_for(svc._jobs[j1].done_event.wait(), timeout=3.0)
+                await asyncio.wait_for(svc._jobs[j2].done_event.wait(), timeout=3.0)
+                assert svc._jobs[j1].status == "done"
+                assert svc._jobs[j2].status == "done"
+                assert max_active == 1
+        finally:
+            await svc.stop()
+
+    asyncio.run(_scenario())

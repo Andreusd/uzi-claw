@@ -1,6 +1,7 @@
 """Main entry point for UziClaw Telegram Bot."""
 
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -39,8 +40,7 @@ def setup_logging() -> None:
         datefmt="%Y-%m-%d %H:%M:%S",
         secrets=(TELEGRAM_TOKEN, MESH_TOKEN),
     )
-    handlers = [
-        logging.StreamHandler(),
+    handlers: list[logging.Handler] = [
         RotatingFileHandler(
             PROJECT_ROOT / "bot.log",
             maxBytes=5 * 1024 * 1024,
@@ -48,6 +48,10 @@ def setup_logging() -> None:
             encoding="utf-8",
         ),
     ]
+    # Under pythonw.exe on Windows, sys.stderr is None; attaching StreamHandler would raise
+    # and swallow an AttributeError inside StreamHandler.handleError() on every log record.
+    if sys.stderr is not None:
+        handlers.insert(0, logging.StreamHandler())
     for handler in handlers:
         handler.setFormatter(formatter)
 
@@ -80,6 +84,13 @@ def main() -> None:
                 pass
         sys.exit(1)
 
+    pid_file = PROJECT_ROOT / "data" / "uziclaw.pid"
+    try:
+        pid_file.parent.mkdir(parents=True, exist_ok=True)
+        pid_file.write_text(str(os.getpid()), encoding="utf-8")
+    except Exception as e:
+        logger.debug("Could not write PID file %s: %s", pid_file, e)
+
     # Initialize desktop system tray icon if enabled
     if ENABLE_TRAY_ICON and "--no-tray" not in sys.argv:
         start_tray_in_background(session_manager=session_manager)
@@ -92,6 +103,11 @@ def main() -> None:
         logger.info("Shutdown requested. Stopping bot...")
     finally:
         stop_tray()
+        try:
+            if pid_file.exists() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                pid_file.unlink()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

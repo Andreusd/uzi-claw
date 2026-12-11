@@ -127,12 +127,19 @@ class SessionManager:
         self._sessions: Dict[str, SessionState] = {}
         self._ensure_db()
 
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=10.0)
+        conn.execute("PRAGMA busy_timeout=5000;")
+        return conn
+
     def _ensure_db(self) -> None:
         """Create sessions table in SQLite if not existing, with migrations."""
         try:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(self.db_path)
+            conn = self._connect()
             try:
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute("PRAGMA synchronous=NORMAL;")
                 with conn:
                     conn.execute("""
                         CREATE TABLE IF NOT EXISTS sessions (
@@ -148,6 +155,10 @@ class SessionManager:
                             updated_at REAL NOT NULL,
                             forum_topic_id INTEGER
                         );
+                    """)
+                    conn.execute("""
+                        CREATE INDEX IF NOT EXISTS idx_sessions_conversation_id
+                        ON sessions(conversation_id);
                     """)
                     # Migration check in case table exists without forum_topic_id
                     cursor = conn.cursor()
@@ -167,7 +178,7 @@ class SessionManager:
         """Persist session state to SQLite."""
         try:
             key = self._session_key(session.chat_id, session.thread_id)
-            conn = sqlite3.connect(self.db_path)
+            conn = self._connect()
             try:
                 with conn:
                     conn.execute(
@@ -209,7 +220,7 @@ class SessionManager:
         """Load session state from SQLite if exists."""
         try:
             key = self._session_key(chat_id, thread_id)
-            conn = sqlite3.connect(self.db_path)
+            conn = self._connect()
             try:
                 cursor = conn.cursor()
                 cursor.execute(
@@ -261,7 +272,7 @@ class SessionManager:
 
         # 2. Query SQLite DB
         try:
-            conn = sqlite3.connect(self.db_path)
+            conn = self._connect()
             try:
                 cursor = conn.cursor()
                 if FORUM_GROUP_ID:
@@ -528,7 +539,7 @@ class SessionManager:
         if not conv_map:
             return []
 
-        sorted_convs = sorted(conv_map.values(), key=lambda x: x["timestamp"], reverse=True)
+        sorted_convs = sorted(conv_map.values(), key=lambda x: x["timestamp"], reverse=True)[:limit]
         for c in sorted_convs:
             ts = c["timestamp"]
             if ts:
@@ -541,7 +552,7 @@ class SessionManager:
                 c["time_str"] = ""
             c["is_running"] = self.is_conversation_running(c["id"])
 
-        return sorted_convs[:limit]
+        return sorted_convs
 
     @staticmethod
     def _clean_prompt_display(raw: str) -> str:
@@ -596,6 +607,10 @@ class SessionManager:
                     return True
                 finally:
                     os.close(fd)
+            except PermissionError:
+                # On Windows, an exclusively held lock file raises PermissionError on open
+                if sys.platform == "win32":
+                    return True
             except Exception:
                 pass
 

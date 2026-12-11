@@ -27,7 +27,7 @@ from src.config import (
     MESH_PORT,
     MESH_TOKEN,
 )
-from src.mesh_server import (
+from src.mesh_crypto import (
     PeerInfo,
     build_hmac_headers,
     get_lan_broadcast_targets,
@@ -68,10 +68,21 @@ def _verify_peer_response(
     return resp
 
 
-def _signed_get(url: str, path_qs: str, token: Optional[str] = None, timeout: float = 10.0) -> httpx.Response:
+def _signed_get(
+    url: str,
+    path_qs: str,
+    token: Optional[str] = None,
+    timeout: float = 10.0,
+    client: Optional[httpx.Client] = None,
+) -> httpx.Response:
     tok = MESH_TOKEN if token is None else token
     headers = build_hmac_headers("GET", path_qs, b"", tok)
-    resp = httpx.get(f"{url.rstrip('/')}{path_qs}", headers=headers, timeout=timeout)
+    full_url = f"{url.rstrip('/')}{path_qs}"
+    resp = (
+        client.get(full_url, headers=headers, timeout=timeout)
+        if client is not None
+        else httpx.get(full_url, headers=headers, timeout=timeout)
+    )
     return _verify_peer_response("GET", path_qs, headers["X-Mesh-Nonce"], resp, tok)
 
 
@@ -81,6 +92,7 @@ def _signed_post(
     payload: Optional[dict[str, Any]] = None,
     token: Optional[str] = None,
     timeout: float = 10.0,
+    client: Optional[httpx.Client] = None,
 ) -> httpx.Response:
     tok = MESH_TOKEN if token is None else token
     body = (
@@ -91,7 +103,12 @@ def _signed_post(
     headers = build_hmac_headers("POST", path_qs, body, tok)
     if payload is not None:
         headers["Content-Type"] = "application/json"
-    resp = httpx.post(f"{url.rstrip('/')}{path_qs}", content=body, headers=headers, timeout=timeout)
+    full_url = f"{url.rstrip('/')}{path_qs}"
+    resp = (
+        client.post(full_url, content=body, headers=headers, timeout=timeout)
+        if client is not None
+        else httpx.post(full_url, content=body, headers=headers, timeout=timeout)
+    )
     return _verify_peer_response("POST", path_qs, headers["X-Mesh-Nonce"], resp, tok)
 
 
@@ -334,11 +351,16 @@ def resolve_peer_url(
     return norm, peers[norm].url.rstrip("/")
 
 
-def check_peer_health(url: str, token: Optional[str] = None, timeout: float = 2.5) -> dict[str, Any]:
+def check_peer_health(
+    url: str,
+    token: Optional[str] = None,
+    timeout: float = 2.5,
+    client: Optional[httpx.Client] = None,
+) -> dict[str, Any]:
     """Check GET /v1/health on a peer URL."""
     token = MESH_TOKEN if token is None else token
     try:
-        resp = _signed_get(url, "/v1/health", token=token, timeout=timeout)
+        resp = _signed_get(url, "/v1/health", token=token, timeout=timeout, client=client)
         if resp.status_code == 200:
             data = resp.json()
             data["online"] = True
@@ -360,20 +382,21 @@ def cmd_peers(args: argparse.Namespace) -> int:
     peers = collect_peers(allow_probe=bool(args.probe or True))
     results: list[dict[str, Any]] = []
 
-    for name in sorted(peers.keys()):
-        p = peers[name]
-        entry = p.to_dict()
-        if not args.no_check:
-            health = check_peer_health(p.url, token=MESH_TOKEN, timeout=2.5)
-            entry["online"] = bool(health.get("online"))
-            if health.get("online"):
-                entry["os"] = health.get("os") or entry["os"]
-                entry["desc"] = health.get("desc") or entry["desc"]
-                entry["active_jobs"] = health.get("active_jobs", 0)
-                entry["uptime_seconds"] = health.get("uptime_seconds", 0)
-            else:
-                entry["health_error"] = health.get("error", "unreachable")
-        results.append(entry)
+    with httpx.Client() as client:
+        for name in sorted(peers.keys()):
+            p = peers[name]
+            entry = p.to_dict()
+            if not args.no_check:
+                health = check_peer_health(p.url, token=MESH_TOKEN, timeout=2.5, client=client)
+                entry["online"] = bool(health.get("online"))
+                if health.get("online"):
+                    entry["os"] = health.get("os") or entry["os"]
+                    entry["desc"] = health.get("desc") or entry["desc"]
+                    entry["active_jobs"] = health.get("active_jobs", 0)
+                    entry["uptime_seconds"] = health.get("uptime_seconds", 0)
+                else:
+                    entry["health_error"] = health.get("error", "unreachable")
+            results.append(entry)
 
     if args.json:
         print(json.dumps({"node": MESH_NODE_NAME, "peers": results}, ensure_ascii=False, indent=2))
@@ -437,58 +460,61 @@ def cmd_ask(args: argparse.Namespace) -> int:
     if args.conversation_id:
         payload["conversation_id"] = args.conversation_id
 
-    try:
-        resp = _signed_post(
-            peer_url,
-            "/v1/tasks",
-            payload=payload,
-            token=MESH_TOKEN,
-            timeout=max(20.0, payload["wait_seconds"] + 5.0),
-        )
-    except Exception as e:
-        msg = f"Falha ao conectar em '{peer_name}' ({peer_url}): {e}"
-        if args.json:
-            print(json.dumps({"status": "error", "peer": peer_name, "error": msg}, ensure_ascii=False))
-        else:
-            print(f"❌ {msg}", file=sys.stderr)
-        return 1
-
-    if resp.status_code not in (200, 202):
-        if args.json:
-            print(json.dumps({"status": "error", "peer": peer_name, "http_status": resp.status_code, "body": resp.text}, ensure_ascii=False))
-        else:
-            print(f"❌ Peer '{peer_name}' retornou HTTP {resp.status_code}: {resp.text}", file=sys.stderr)
-        return 1
-
-    job = resp.json()
-    job_id = job.get("job_id")
-
-    if args.async_mode or job.get("status") != "running":
-        return _print_job_result(job, peer_name, as_json=args.json)
-
-    # Poll until finished or timeout
-    deadline = time.monotonic() + float(args.timeout)
-    poll_interval = max(0.5, float(args.poll_interval))
-    while time.monotonic() < deadline:
-        time.sleep(min(poll_interval, max(0.1, deadline - time.monotonic())))
+    with httpx.Client() as client:
         try:
-            poll_resp = _signed_get(
+            resp = _signed_post(
                 peer_url,
-                f"/v1/tasks/{job_id}",
+                "/v1/tasks",
+                payload=payload,
                 token=MESH_TOKEN,
-                timeout=10.0,
+                timeout=max(20.0, payload["wait_seconds"] + 5.0),
+                client=client,
             )
-            if poll_resp.status_code == 200:
-                job = poll_resp.json()
-                if job.get("status") != "running":
-                    return _print_job_result(job, peer_name, as_json=args.json)
         except Exception as e:
-            msg = f"Erro ao consultar status do job {job_id} em '{peer_name}': {e}"
+            msg = f"Falha ao conectar em '{peer_name}' ({peer_url}): {e}"
             if args.json:
-                print(json.dumps({"status": "error", "job_id": job_id, "error": msg}, ensure_ascii=False))
+                print(json.dumps({"status": "error", "peer": peer_name, "error": msg}, ensure_ascii=False))
             else:
                 print(f"❌ {msg}", file=sys.stderr)
             return 1
+
+        if resp.status_code not in (200, 202):
+            if args.json:
+                print(json.dumps({"status": "error", "peer": peer_name, "http_status": resp.status_code, "body": resp.text}, ensure_ascii=False))
+            else:
+                print(f"❌ Peer '{peer_name}' retornou HTTP {resp.status_code}: {resp.text}", file=sys.stderr)
+            return 1
+
+        job = resp.json()
+        job_id = job.get("job_id")
+
+        if args.async_mode or job.get("status") != "running":
+            return _print_job_result(job, peer_name, as_json=args.json)
+
+        # Poll until finished or timeout reusing a single persistent HTTP connection
+        deadline = time.monotonic() + float(args.timeout)
+        poll_interval = max(0.5, float(args.poll_interval))
+        while time.monotonic() < deadline:
+            time.sleep(min(poll_interval, max(0.1, deadline - time.monotonic())))
+            try:
+                poll_resp = _signed_get(
+                    peer_url,
+                    f"/v1/tasks/{job_id}",
+                    token=MESH_TOKEN,
+                    timeout=10.0,
+                    client=client,
+                )
+                if poll_resp.status_code == 200:
+                    job = poll_resp.json()
+                    if job.get("status") != "running":
+                        return _print_job_result(job, peer_name, as_json=args.json)
+            except Exception as e:
+                msg = f"Erro ao consultar status do job {job_id} em '{peer_name}': {e}"
+                if args.json:
+                    print(json.dumps({"status": "error", "job_id": job_id, "error": msg}, ensure_ascii=False))
+                else:
+                    print(f"❌ {msg}", file=sys.stderr)
+                return 1
 
     # Timeout reached while still running
     out = {

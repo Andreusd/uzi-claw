@@ -9,7 +9,9 @@ from pathlib import Path
 from typing import Optional, Any
 
 import shutil
+import subprocess
 import sys
+from .antigravity_runner import SUBPROCESS_STREAM_LIMIT, _kill_process_tree
 from .config import DEFAULT_SHELL
 
 logger = logging.getLogger(__name__)
@@ -22,6 +24,7 @@ class TerminalRunner:
 
     def __init__(self):
         self._current_process: Optional[asyncio.subprocess.Process] = None
+        self._in_own_process_group: bool = False
         self._is_cancelled = False
 
     @property
@@ -42,7 +45,12 @@ class TerminalRunner:
                 try:
                     proc.send_signal(signal.CTRL_BREAK_EVENT)
                 except Exception:
-                    proc.terminate()
+                    await _kill_process_tree(proc, self._in_own_process_group, force=False)
+            elif self._in_own_process_group:
+                try:
+                    os.killpg(proc.pid, signal.SIGINT)
+                except (ProcessLookupError, PermissionError, OSError):
+                    proc.send_signal(signal.SIGINT)
             else:
                 proc.send_signal(signal.SIGINT)
             for _ in range(6):
@@ -52,7 +60,7 @@ class TerminalRunner:
 
             if proc.returncode is None:
                 logger.warning("Process did not exit on interrupt, terminating PID %d", proc.pid)
-                proc.terminate()
+                await _kill_process_tree(proc, self._in_own_process_group, force=True)
             return True
         except ProcessLookupError:
             return True
@@ -69,7 +77,7 @@ class TerminalRunner:
         self._is_cancelled = True
         logger.info("Attempting to terminate running shell process PID %d", proc.pid)
         try:
-            proc.terminate()
+            await _kill_process_tree(proc, self._in_own_process_group, force=False)
             for _ in range(6):
                 if proc.returncode is not None:
                     break
@@ -77,7 +85,7 @@ class TerminalRunner:
 
             if proc.returncode is None:
                 logger.warning("Force killing shell process PID %d", proc.pid)
-                proc.kill()
+                await _kill_process_tree(proc, self._in_own_process_group, force=True)
             return True
         except ProcessLookupError:
             return True
@@ -132,12 +140,13 @@ class TerminalRunner:
         logger.info("Executing shell command in %s: %s", work_dir, command)
 
         try:
-            extra_kwargs = {}
+            extra_kwargs: dict[str, Any] = {}
             if is_win:
-                import subprocess
                 extra_kwargs["creationflags"] = (
                     subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
                 )
+            else:
+                extra_kwargs["start_new_session"] = True
 
             self._current_process = await asyncio.create_subprocess_exec(
                 *cmd_args,
@@ -145,8 +154,10 @@ class TerminalRunner:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=os.environ.copy(),
+                limit=SUBPROCESS_STREAM_LIMIT,
                 **extra_kwargs,
             )
+            self._in_own_process_group = True
 
             try:
                 stdout_bytes, stderr_bytes = await asyncio.wait_for(
@@ -226,3 +237,4 @@ class TerminalRunner:
             }
         finally:
             self._current_process = None
+            self._in_own_process_group = False

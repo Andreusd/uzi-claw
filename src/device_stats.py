@@ -1,5 +1,6 @@
-"""Device and system statistics collector for Linux hosts."""
+"""Device and system statistics collector for Linux and Windows hosts."""
 
+import ctypes
 import glob
 import logging
 import os
@@ -9,6 +10,44 @@ from pathlib import Path
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
+
+
+class _SYSTEM_POWER_STATUS(ctypes.Structure):
+    _fields_ = [
+        ("ACLineStatus", ctypes.c_ubyte),
+        ("BatteryFlag", ctypes.c_ubyte),
+        ("BatteryLifePercent", ctypes.c_ubyte),
+        ("SystemStatusFlag", ctypes.c_ubyte),
+        ("BatteryLifeTime", ctypes.c_ulong),
+        ("BatteryFullLifeTime", ctypes.c_ulong),
+    ]
+
+
+class _MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", ctypes.c_ulong),
+        ("dwMemoryLoad", ctypes.c_ulong),
+        ("ullTotalPhys", ctypes.c_ulonglong),
+        ("ullAvailPhys", ctypes.c_ulonglong),
+        ("ullTotalPageFile", ctypes.c_ulonglong),
+        ("ullAvailPageFile", ctypes.c_ulonglong),
+        ("ullTotalVirtual", ctypes.c_ulonglong),
+        ("ullAvailVirtual", ctypes.c_ulonglong),
+        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+    ]
+
+
+def _get_windows_power_status() -> Optional[_SYSTEM_POWER_STATUS]:
+    """Query Win32 GetSystemPowerStatus using the full 12-byte SYSTEM_POWER_STATUS struct."""
+    if platform.system() != "Windows":
+        return None
+    try:
+        sps = _SYSTEM_POWER_STATUS()
+        if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(sps)):
+            return sps
+    except Exception as e:
+        logger.debug("Failed to read Windows power status: %s", e)
+    return None
 
 
 def make_progress_bar(percent: float, length: int = 10) -> str:
@@ -36,49 +75,36 @@ def get_battery_info() -> Optional[dict[str, Any]]:
     Returns None if no battery is found.
     """
     if platform.system() == "Windows":
-        try:
-            import ctypes
-            class SYSTEM_POWER_STATUS(ctypes.Structure):
-                _fields_ = [
-                    ("ACLineStatus", ctypes.c_ubyte),
-                    ("BatteryFlag", ctypes.c_ubyte),
-                    ("BatteryLifePercent", ctypes.c_ubyte),
-                    ("SystemStatusFlag", ctypes.c_ubyte),
-                    ("BatteryLifeTime", ctypes.c_ulong),
-                    ("BatteryFullLifeTime", ctypes.c_ulong),
-                ]
+        sps = _get_windows_power_status()
+        if sps is not None:
+            # BatteryFlag == 128 means No System Battery, 255 means Unknown
+            if sps.BatteryFlag == 128 or sps.BatteryLifePercent == 255:
+                return None
+            capacity = int(sps.BatteryLifePercent)
+            ac_connected = (sps.ACLineStatus == 1)
+            is_charging = bool(sps.BatteryFlag & 8)
+            if is_charging:
+                status = "Charging"
+            elif ac_connected:
+                status = "Full / AC Connected" if capacity >= 95 else "AC Connected"
+            else:
+                status = "Discharging"
 
-            sps = SYSTEM_POWER_STATUS()
-            if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(sps)):
-                # BatteryFlag == 128 means No System Battery, 255 means Unknown
-                if sps.BatteryFlag == 128 or sps.BatteryLifePercent == 255:
-                    return None
-                capacity = int(sps.BatteryLifePercent)
-                ac_connected = (sps.ACLineStatus == 1)
-                is_charging = bool(sps.BatteryFlag & 8)
-                if is_charging:
-                    status = "Charging"
-                elif ac_connected:
-                    status = "Full / AC Connected" if capacity >= 95 else "AC Connected"
-                else:
-                    status = "Discharging"
+            time_str = ""
+            if sps.BatteryLifeTime != 0xFFFFFFFF and sps.BatteryLifeTime > 0:
+                h, rem = divmod(sps.BatteryLifeTime, 3600)
+                m = rem // 60
+                time_str = f"~{h}h {m}m left"
 
-                time_str = ""
-                if sps.BatteryLifeTime != 0xFFFFFFFF and sps.BatteryLifeTime > 0:
-                    h, rem = divmod(sps.BatteryLifeTime, 3600)
-                    m = rem // 60
-                    time_str = f"~{h}h {m}m left"
-
-                return {
-                    "name": "BAT0",
-                    "capacity": capacity,
-                    "status": status,
-                    "power_w": 0.0,
-                    "time_estimate": time_str,
-                    "ac_connected": ac_connected,
-                }
-        except Exception as e:
-            logger.debug("Failed to read Windows battery: %s", e)
+            return {
+                "name": "BAT0",
+                "capacity": capacity,
+                "status": status,
+                "power_w": 0.0,
+                "time_estimate": time_str,
+                "ac_connected": ac_connected,
+            }
+        return None
 
     bat_paths = sorted(glob.glob("/sys/class/power_supply/BAT*"))
     if not bat_paths:
@@ -221,22 +247,8 @@ def get_memory_info() -> dict[str, Any]:
     """Parse memory statistics for RAM and Swap."""
     if platform.system() == "Windows":
         try:
-            import ctypes
-            class MEMORYSTATUSEX(ctypes.Structure):
-                _fields_ = [
-                    ("dwLength", ctypes.c_ulong),
-                    ("dwMemoryLoad", ctypes.c_ulong),
-                    ("ullTotalPhys", ctypes.c_ulonglong),
-                    ("ullAvailPhys", ctypes.c_ulonglong),
-                    ("ullTotalPageFile", ctypes.c_ulonglong),
-                    ("ullAvailPageFile", ctypes.c_ulonglong),
-                    ("ullTotalVirtual", ctypes.c_ulonglong),
-                    ("ullAvailVirtual", ctypes.c_ulonglong),
-                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
-                ]
-
-            stat = MEMORYSTATUSEX()
-            stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
                 tot = stat.ullTotalPhys
                 avail = stat.ullAvailPhys
@@ -408,15 +420,9 @@ def format_device_stats() -> str:
         # Check if AC adapter is online
         ac_online = False
         if platform.system() == "Windows":
-            try:
-                import ctypes
-                class SPS(ctypes.Structure):
-                    _fields_ = [("ACLineStatus", ctypes.c_ubyte)]
-                s = SPS()
-                if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(s)):
-                    ac_online = (s.ACLineStatus == 1)
-            except Exception:
-                pass
+            sps = _get_windows_power_status()
+            if sps is not None:
+                ac_online = (sps.ACLineStatus == 1)
         else:
             for ac_path in glob.glob("/sys/class/power_supply/*"):
                 p = Path(ac_path)

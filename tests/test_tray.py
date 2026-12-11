@@ -131,6 +131,59 @@ class TestTrayComponent(unittest.TestCase):
             decoded = base64.b64decode(argv[enc_idx]).decode("utf-16le")
             self.assertIn("Get-Content 'bot.log' -Wait", decoded)
 
+    def test_windows_tray_caches_hbitmaps_and_skips_cross_thread_menu_rebuild(self):
+        """Verify Windows tray caches HBITMAPs per icon kind and does not rebuild menus in trigger_update()."""
+        tray = WindowsTrayManager()
+        mock_icon = MagicMock()
+        tray._icon = mock_icon
+        tray._is_running = True
+        tray._idle_image = "idle_img"
+        tray._active_image = "active_img"
+        tray._last_active = False
+        tray._last_title = "UziClaw: Online (Idle)"
+
+        tray.trigger_update()
+        mock_icon.update_menu.assert_not_called()
+
+        if sys.platform == "win32" and HAS_PYSTRAY:
+            from src.tray import _ColoredWindowsIcon, generate_tray_icon
+            icon = _ColoredWindowsIcon("test", icon=generate_tray_icon(32))
+            try:
+                h1 = icon._get_cached_hbitmap("logs")
+                h2 = icon._get_cached_hbitmap("logs")
+                self.assertIsNotNone(h1)
+                self.assertEqual(h1, h2, "Expected cached HBITMAP handle to be reused")
+            finally:
+                icon._free_item_hbitmaps()
+                self.assertEqual(len(icon._hbitmap_cache), 0)
+
+    def test_tray_main_loop_coroutine_scheduling(self):
+        """Verify _schedule_coro_on_main_loop runs coroutines safely from background threads."""
+        import asyncio
+        import threading
+        from src.tray import set_tray_event_loop, _schedule_coro_on_main_loop
+
+        async def _scenario():
+            loop = asyncio.get_running_loop()
+            done = asyncio.Event()
+            set_tray_event_loop(loop)
+
+            async def _mark():
+                done.set()
+
+            scheduled = []
+            def _worker():
+                scheduled.append(_schedule_coro_on_main_loop(_mark()))
+
+            t = threading.Thread(target=_worker)
+            t.start()
+            t.join(timeout=2.0)
+            self.assertEqual(scheduled, [True])
+            await asyncio.wait_for(done.wait(), timeout=2.0)
+            set_tray_event_loop(None)
+
+        asyncio.run(_scenario())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -339,6 +339,7 @@ if HAS_DBUS:
             self._last_register_attempt = 0.0
             self._timer_id = None
             self._is_screen_locked = False
+            self._screensaver_signal_connected = False
             self._last_menu_state = None
 
             self._setup_screensaver_listener()
@@ -351,6 +352,7 @@ if HAS_DBUS:
         def _setup_screensaver_listener(self):
             """Listen to screensaver signals to sleep while screen is locked and wake immediately on unlock."""
             try:
+                connected = False
                 for iface in ("org.gnome.ScreenSaver", "org.freedesktop.ScreenSaver"):
                     try:
                         self.bus.add_signal_receiver(
@@ -358,8 +360,10 @@ if HAS_DBUS:
                             signal_name="ActiveChanged",
                             dbus_interface=iface,
                         )
+                        connected = True
                     except Exception:
                         pass
+                self._screensaver_signal_connected = connected
                 self._is_screen_locked = self._check_screen_locked()
             except Exception as e:
                 logger.debug("Could not setup screensaver listener: %s", e)
@@ -407,11 +411,15 @@ if HAS_DBUS:
                 self._timer_id = GLib.idle_add(self._on_timer_tick)
                 return
 
-            if self._is_screen_locked or self._check_screen_locked():
-                self._is_screen_locked = True
+            if self._screensaver_signal_connected:
+                locked = self._is_screen_locked
+            else:
+                locked = self._is_screen_locked or self._check_screen_locked()
+                self._is_screen_locked = locked
+
+            if locked:
                 interval = 30  # Screen is locked/off: poll very lazily
             else:
-                self._is_screen_locked = False
                 is_running, _, _ = self.get_activity_status()
                 interval = 2 if is_running else 10  # 2s if task running, 10s if idle
 
@@ -440,12 +448,16 @@ if HAS_DBUS:
             self.is_registered = False
             logger.debug("Could not register with StatusNotifierWatcher (will retry or rely on bus scanner).")
 
+        def _get_mesh_service(self):
+            try:
+                from .mesh_server import mesh_service
+                return mesh_service
+            except Exception:
+                return None
+
         def get_activity_status(self) -> tuple[bool, str, dict]:
             """Return (is_running, description, session_details)."""
-            if not self.session_manager:
-                return False, "Online (Standby)", {}
-
-            sessions = getattr(self.session_manager, "_sessions", {})
+            sessions = getattr(self.session_manager, "_sessions", {}) if self.session_manager else {}
             for session in sessions.values():
                 if session.terminal_runner and session.terminal_runner.is_running:
                     return True, "Running Shell Command", {
@@ -459,6 +471,22 @@ if HAS_DBUS:
                         "cwd": session.cwd,
                         "autopilot": session.autopilot,
                     }
+                for bg in getattr(session, "background_runners", ()):
+                    if bg and bg.is_running:
+                        return True, "Processing Agent Turn...", {
+                            "cid": session.conversation_id or "Background Turn",
+                            "cwd": session.cwd,
+                            "autopilot": session.autopilot,
+                        }
+
+            mesh = self._get_mesh_service()
+            if mesh and getattr(mesh, "is_running", False):
+                active_jobs = mesh.get_active_jobs()
+                if active_jobs:
+                    return True, f"Running Mesh Job ({len(active_jobs)})", {}
+
+            if not self.session_manager:
+                return False, "Online (Standby)", {}
 
             # If sessions exist, return last active info
             if sessions:
@@ -506,23 +534,26 @@ if HAS_DBUS:
             return True
 
         def interrupt_current_task(self):
-            """Interrupt active runner task if running."""
+            """Interrupt active runner, terminal, background, or mesh tasks safely on the main asyncio loop."""
             logger.info("Tray clicked: Interrupt current task")
-            if not self.session_manager:
-                return
-            sessions = getattr(self.session_manager, "_sessions", {})
-            for session in sessions.values():
-                if session.terminal_runner and session.terminal_runner.is_running:
-                    session.terminal_runner.interrupt()
-                if session.runner and session.runner.is_running:
-                    # Async interrupt wrapper
-                    try:
-                        import asyncio
-                        loop = asyncio.get_event_loop()
-                        if loop.is_running():
-                            asyncio.run_coroutine_threadsafe(session.runner.interrupt(), loop)
-                    except Exception as e:
-                        logger.error("Failed to interrupt runner: %s", e)
+            if self.session_manager:
+                sessions = getattr(self.session_manager, "_sessions", {})
+                for session in sessions.values():
+                    runners = [
+                        getattr(session, "terminal_runner", None),
+                        getattr(session, "runner", None),
+                        *list(getattr(session, "background_runners", ())),
+                    ]
+                    for runner in runners:
+                        if runner and getattr(runner, "is_running", False):
+                            if not _schedule_coro_on_main_loop(runner.interrupt()):
+                                logger.warning("Main asyncio loop unavailable to interrupt runner from Linux tray.")
+
+            mesh = self._get_mesh_service()
+            if mesh and getattr(mesh, "is_running", False):
+                for job in mesh.get_active_jobs():
+                    _schedule_coro_on_main_loop(mesh.cancel_job(job.job_id))
+
             self.refresh_state()
 
         def reset_current_session(self):
@@ -689,7 +720,6 @@ def spawn_windows_delayed_restart(delay_seconds: float = 2.0) -> None:
     proj_dir = str(PROJECT_ROOT)
     flags = (
         getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        | getattr(subprocess, "DETACHED_PROCESS", 0)
         | getattr(subprocess, "CREATE_NO_WINDOW", 0)
     )
     helper_code = (
@@ -937,31 +967,37 @@ if HAS_PYSTRAY and pystray is not None:
             self.icon_key = icon_key
 
     class _ColoredWindowsIcon(pystray.Icon):
-        """pystray Icon subclass that attaches crisp HiDPI color HBITMAP icons and refreshes on right-click."""
+        """pystray Icon subclass that caches HiDPI color HBITMAP icons and refreshes on right-click."""
 
         def __init__(self, *args, **kwargs):
-            self._item_hbitmaps: list[int] = []
+            self._hbitmap_cache: dict[str, int] = {}
             self._menu_icon_size = _get_windows_menu_icon_size()
             super().__init__(*args, **kwargs)
 
         def _free_item_hbitmaps(self) -> None:
-            if not self._item_hbitmaps:
+            if not self._hbitmap_cache:
                 return
             try:
                 import ctypes
 
                 gdi32 = ctypes.windll.gdi32
-                for hbmp in self._item_hbitmaps:
+                for hbmp in self._hbitmap_cache.values():
                     try:
                         gdi32.DeleteObject(ctypes.c_void_p(hbmp))
                     except Exception:
                         pass
             finally:
-                self._item_hbitmaps.clear()
+                self._hbitmap_cache.clear()
 
-        def _update_menu(self):
-            self._free_item_hbitmaps()
-            super()._update_menu()
+        def _get_cached_hbitmap(self, key: str) -> Optional[int]:
+            hbmp = self._hbitmap_cache.get(key)
+            if hbmp:
+                return hbmp
+            pil_img = _render_menu_icon(key, size=self._menu_icon_size)
+            hbmp = _pil_image_to_hbitmap(pil_img)
+            if hbmp:
+                self._hbitmap_cache[key] = hbmp
+            return hbmp
 
         def _create_menu_item(self, descriptor, callbacks):
             item = super()._create_menu_item(descriptor, callbacks)
@@ -972,10 +1008,8 @@ if HAS_PYSTRAY and pystray is not None:
 
                     key = icon_key_spec() if callable(icon_key_spec) else icon_key_spec
                     if key:
-                        pil_img = _render_menu_icon(str(key), size=self._menu_icon_size)
-                        hbmp = _pil_image_to_hbitmap(pil_img)
+                        hbmp = self._get_cached_hbitmap(str(key))
                         if hbmp:
-                            self._item_hbitmaps.append(hbmp)
                             item.fMask |= win32.MIIM_BITMAP
                             item.hbmpItem = hbmp
                 except Exception as e:
@@ -1007,6 +1041,7 @@ class WindowsTrayManager:
         self._idle_image: Optional[Any] = None
         self._active_image: Optional[Any] = None
         self._last_active: Optional[bool] = None
+        self._last_title: Optional[str] = None
 
     @property
     def is_available(self) -> bool:
@@ -1028,6 +1063,9 @@ class WindowsTrayManager:
                     return True, "Running Shell Command"
                 if session.runner and session.runner.is_running:
                     return True, "Processing Agent Turn..."
+                for bg in getattr(session, "background_runners", ()):
+                    if bg and bg.is_running:
+                        return True, "Processing Agent Turn..."
 
         mesh = self._get_mesh_service()
         if mesh and getattr(mesh, "is_running", False):
@@ -1079,33 +1117,40 @@ class WindowsTrayManager:
             return True
 
     def interrupt_current_task(self) -> None:
-        """Interrupt any active agent turn, terminal command, or UziMesh job."""
+        """Interrupt any active agent turn, terminal command, or UziMesh job thread-safely."""
         logger.info("Windows tray clicked: Interrupt running task")
         if self.session_manager:
             sessions = getattr(self.session_manager, "_sessions", {})
             for session in sessions.values():
-                for runner in (getattr(session, "terminal_runner", None), getattr(session, "runner", None)):
+                runners = [
+                    getattr(session, "terminal_runner", None),
+                    getattr(session, "runner", None),
+                    *list(getattr(session, "background_runners", ())),
+                ]
+                for runner in runners:
                     if runner and getattr(runner, "is_running", False):
-                        try:
-                            proc = getattr(runner, "_current_process", None)
-                            if proc and proc.returncode is None:
-                                runner._is_cancelled = True
-                                proc.terminate()
-                        except Exception as e:
-                            logger.error("Failed to interrupt runner from Windows tray: %s", e)
+                        if not _schedule_coro_on_main_loop(runner.interrupt()):
+                            try:
+                                proc = getattr(runner, "_current_process", None)
+                                if proc and proc.returncode is None:
+                                    runner._is_cancelled = True
+                                    proc.terminate()
+                            except Exception as e:
+                                logger.error("Failed to interrupt runner from Windows tray: %s", e)
 
         mesh = self._get_mesh_service()
         if mesh and getattr(mesh, "is_running", False):
             for job in mesh.get_active_jobs():
-                try:
-                    job.status = "cancelled"
-                    job.error = "Cancelled from Windows system tray"
-                    proc = getattr(job.runner, "_current_process", None) if job.runner else None
-                    if proc and proc.returncode is None:
-                        job.runner._is_cancelled = True
-                        proc.terminate()
-                except Exception as e:
-                    logger.error("Failed to cancel mesh job %s from Windows tray: %s", job.job_id, e)
+                if not _schedule_coro_on_main_loop(mesh.cancel_job(job.job_id)):
+                    try:
+                        job.status = "cancelled"
+                        job.error = "Cancelled from Windows system tray"
+                        proc = getattr(job.runner, "_current_process", None) if job.runner else None
+                        if proc and proc.returncode is None:
+                            job.runner._is_cancelled = True
+                            proc.terminate()
+                    except Exception as e:
+                        logger.error("Failed to cancel mesh job %s from Windows tray: %s", job.job_id, e)
 
         self.trigger_update()
 
@@ -1138,14 +1183,7 @@ class WindowsTrayManager:
 
     def _request_main_shutdown(self, failsafe_seconds: float = 4.0) -> None:
         """Signal the main thread to shut down gracefully, with a hard-exit failsafe."""
-        import _thread
-
-        def _failsafe():
-            time.sleep(failsafe_seconds)
-            os._exit(0)
-
-        threading.Thread(target=_failsafe, name="UziClawExitFailsafe", daemon=True).start()
-        _thread.interrupt_main()
+        request_main_shutdown(failsafe_seconds=failsafe_seconds)
 
     def restart_app(self) -> None:
         """Cleanly stop the tray icon, schedule a detached restart, and exit this instance."""
@@ -1277,6 +1315,7 @@ class WindowsTrayManager:
             ready_event.wait(timeout=2.0)
             self._is_running = True
             self._last_active = False
+            self._last_title = "UziClaw: Online"
             logger.info("UziClaw Windows system tray icon started successfully.")
             return True
         except Exception as e:
@@ -1287,12 +1326,15 @@ class WindowsTrayManager:
         """Update the hover tooltip text on the tray icon."""
         if self._icon and self._is_running:
             try:
-                self._icon.title = f"UziClaw: {text}"
+                title = f"UziClaw: {text}"
+                if title != self._last_title:
+                    self._last_title = title
+                    self._icon.title = title
             except Exception:
                 pass
 
     def trigger_update(self) -> None:
-        """Refresh Windows tray icon image, tooltip, and menu state."""
+        """Refresh Windows tray icon image and tooltip without rebuilding the Win32 menu cross-thread."""
         if not self._icon or not self._is_running:
             return
         try:
@@ -1302,8 +1344,10 @@ class WindowsTrayManager:
                 target_img = self._active_image if is_running else self._idle_image
                 if target_img is not None:
                     self._icon.icon = target_img
-            self._icon.title = f"UziClaw: {desc}"
-            self._icon.update_menu()
+            title = f"UziClaw: {desc}"
+            if title != self._last_title:
+                self._last_title = title
+                self._icon.title = title
         except Exception as e:
             logger.debug("Failed to refresh Windows tray state: %s", e)
 
@@ -1318,6 +1362,7 @@ class WindowsTrayManager:
                 self._icon = None
                 self._is_running = False
                 self._last_active = None
+                self._last_title = None
                 logger.info("Windows system tray icon stopped.")
 
 
@@ -1326,6 +1371,60 @@ SystemTrayManager = WindowsTrayManager
 tray_manager = WindowsTrayManager()
 
 _active_tray_instance = None
+_main_event_loop: Optional[Any] = None
+_main_application: Optional[Any] = None
+
+
+def set_tray_event_loop(loop: Optional[Any]) -> None:
+    """Register the main asyncio event loop for thread-safe tray callbacks."""
+    global _main_event_loop
+    _main_event_loop = loop
+
+
+def set_tray_application(app: Optional[Any]) -> None:
+    """Register the PTB Application instance so tray/commands can trigger clean shutdown."""
+    global _main_application
+    _main_application = app
+
+
+def _schedule_coro_on_main_loop(coro: Any) -> bool:
+    """Schedule an awaitable onto the registered main asyncio loop from a background thread."""
+    import asyncio
+
+    loop = _main_event_loop
+    if loop is not None and not loop.is_closed() and loop.is_running():
+        try:
+            asyncio.run_coroutine_threadsafe(coro, loop)
+            return True
+        except Exception as e:
+            logger.debug("Failed to schedule coroutine on main loop: %s", e)
+    # Close unscheduled coroutine to avoid RuntimeWarning: coroutine was never awaited
+    try:
+        coro.close()
+    except Exception:
+        pass
+    return False
+
+
+def request_main_shutdown(failsafe_seconds: float = 4.0) -> None:
+    """Ask the main PTB Application to stop gracefully, with a hard-exit failsafe."""
+    import _thread
+
+    def _failsafe():
+        time.sleep(failsafe_seconds)
+        os._exit(0)
+
+    threading.Thread(target=_failsafe, name="UziClawExitFailsafe", daemon=True).start()
+
+    app = _main_application
+    stop_running = getattr(app, "stop_running", None)
+    if callable(stop_running):
+        try:
+            stop_running()
+            return
+        except Exception as e:
+            logger.debug("Application.stop_running() failed, falling back to interrupt_main: %s", e)
+    _thread.interrupt_main()
 
 
 def notify_tray_state_changed() -> None:

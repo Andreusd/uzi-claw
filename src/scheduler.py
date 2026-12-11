@@ -144,7 +144,6 @@ class ScheduleStore:
     def _connect(self):
         conn = sqlite3.connect(self.db_path, timeout=10.0)
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA busy_timeout=5000;")
             with conn:
                 yield conn
@@ -155,6 +154,8 @@ class ScheduleStore:
         """Create database directory and table schema if not existing."""
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS schedules (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -536,7 +537,7 @@ class SchedulerService:
                 self._last_media_cleanup = now
                 try:
                     from .media_manager import cleanup_old_media
-                    cleanup_old_media()
+                    await asyncio.to_thread(cleanup_old_media)
                 except Exception as e:
                     logger.debug("Periodic media cleanup failed: %s", e)
 
@@ -555,7 +556,7 @@ class SchedulerService:
     async def _check_and_trigger_due_jobs(self) -> None:
         """Find and trigger due jobs."""
         now = time.time()
-        due_jobs = self.store.get_due_schedules(now_ts=now)
+        due_jobs = await asyncio.to_thread(self.store.get_due_schedules, now)
         for job in due_jobs:
             if not self._running:
                 break
