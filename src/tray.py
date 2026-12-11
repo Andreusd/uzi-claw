@@ -263,7 +263,7 @@ if HAS_DBUS:
                 items.append((
                     self.ID_AUTOSTART,
                     self._make_check_item_props(
-                        get_autostart_label(),
+                        f"🚀 {get_autostart_label()}",
                         checked=self.app.is_autostart_enabled(),
                         enabled=not self.app.is_autostart_busy(),
                     ),
@@ -999,6 +999,26 @@ def _render_menu_icon(kind: str, size: Optional[int] = None) -> Optional[Any]:
             kx = int(s * knob_x)
             kr = int(s * 0.09)
             draw.ellipse((kx - kr, y - kr, kx + kr, y + kr), fill=(255, 255, 255, 255))
+    elif kind == "autostart_on":
+        draw.rounded_rectangle((pad, pad, s - pad, s - pad), radius=int(s * 0.20), fill=(34, 197, 94, 255))
+        cw = max(5, int(s * 0.11))
+        pts = [
+            (int(s * 0.27), int(s * 0.53)),
+            (int(s * 0.43), int(s * 0.69)),
+            (int(s * 0.74), int(s * 0.34)),
+        ]
+        draw.line(pts, fill=(255, 255, 255, 255), width=cw, joint="curve")
+        r = cw // 2
+        for px, py in pts:
+            draw.ellipse((px - r, py - r, px + r, py + r), fill=(255, 255, 255, 255))
+    elif kind == "autostart_off":
+        draw.rounded_rectangle(
+            (pad, pad, s - pad, s - pad),
+            radius=int(s * 0.20),
+            fill=(148, 163, 184, 30),
+            outline=(148, 163, 184, 225),
+            width=max(4, int(s * 0.08)),
+        )
     elif kind == "restart":
         box = (int(s * 0.16), int(s * 0.16), int(s * 0.84), int(s * 0.84))
         color = (59, 130, 246, 255)
@@ -1321,6 +1341,9 @@ class WindowsTrayManager:
     def _is_autostart_enabled(self) -> bool:
         return is_autostart_enabled()
 
+    def _get_autostart_icon_key(self) -> str:
+        return "autostart_on" if self._is_autostart_enabled() else "autostart_off"
+
     def _notify_error(self, title: str, message: str) -> None:
         if not self._icon or not self._is_running:
             return
@@ -1422,11 +1445,11 @@ class WindowsTrayManager:
                 lambda icon, item: open_windows_config(),
                 icon_key="config",
             ),
-            pystray.MenuItem(
+            _ColoredMenuItem(
                 get_autostart_label(),
                 lambda icon, item: self.toggle_autostart(),
-                checked=lambda item: self._is_autostart_enabled(),
                 visible=lambda item: self._is_autostart_supported(),
+                icon_key=self._get_autostart_icon_key,
             ),
             pystray.Menu.SEPARATOR,
             _ColoredMenuItem(

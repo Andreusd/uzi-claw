@@ -107,6 +107,8 @@ class TestTrayComponent(unittest.TestCase):
             "fresh",
             "logs",
             "config",
+            "autostart_on",
+            "autostart_off",
             "restart",
             "quit",
         )
