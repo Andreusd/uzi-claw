@@ -11,6 +11,14 @@ import subprocess
 from pathlib import Path
 from typing import Optional, Callable, Any
 
+from .autostart import (
+    get_autostart_label,
+    get_autostart_status,
+    is_autostart_enabled,
+    is_autostart_supported,
+    set_autostart,
+)
+
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -147,6 +155,7 @@ if HAS_DBUS:
         ID_EDIT_CONFIG = 11
         ID_RESTART = 12
         ID_STOP = 13
+        ID_AUTOSTART = 14
 
         def __init__(self, bus: dbus.Bus, object_path: str, app: "TelegramBridgeTrayApp"):
             super().__init__(bus, object_path)
@@ -157,6 +166,7 @@ if HAS_DBUS:
                 self.ID_RESET: self.app.reset_current_session,
                 self.ID_VIEW_LOGS: open_terminal_logs,
                 self.ID_EDIT_CONFIG: open_config_file,
+                self.ID_AUTOSTART: self.app.toggle_autostart,
                 self.ID_RESTART: self.app.restart_service,
                 self.ID_STOP: self.app.stop_service,
             }
@@ -167,6 +177,16 @@ if HAS_DBUS:
                 "label": dbus.String(label, variant_level=1),
                 "enabled": dbus.Boolean(enabled, variant_level=1),
                 "visible": dbus.Boolean(True, variant_level=1),
+            }, signature="sv")
+
+        def _make_check_item_props(self, label: str, checked: bool, enabled: bool = True) -> dbus.Dictionary:
+            return dbus.Dictionary({
+                "type": dbus.String("standard", variant_level=1),
+                "label": dbus.String(label, variant_level=1),
+                "enabled": dbus.Boolean(enabled, variant_level=1),
+                "visible": dbus.Boolean(True, variant_level=1),
+                "toggle-type": dbus.String("checkmark", variant_level=1),
+                "toggle-state": dbus.Int32(1 if checked else 0, variant_level=1),
             }, signature="sv")
 
         def _make_separator_props(self) -> dbus.Dictionary:
@@ -239,6 +259,15 @@ if HAS_DBUS:
                 self.ID_EDIT_CONFIG,
                 self._make_item_props("⚙️ Edit Configuration (.env)", enabled=True),
             ))
+            if self.app.is_autostart_supported():
+                items.append((
+                    self.ID_AUTOSTART,
+                    self._make_check_item_props(
+                        get_autostart_label(),
+                        checked=self.app.is_autostart_enabled(),
+                        enabled=not self.app.is_autostart_busy(),
+                    ),
+                ))
             items.append((
                 self.ID_RESTART,
                 self._make_item_props("🔄 Restart Service", enabled=True),
@@ -300,6 +329,9 @@ if HAS_DBUS:
 
         @dbus.service.method("com.canonical.dbusmenu", in_signature="i", out_signature="b")
         def AboutToShow(self, id: int):
+            if int(id) == 0 and self.app.refresh_autostart_if_stale():
+                self.revision += 1
+                return dbus.Boolean(True)
             return dbus.Boolean(False)
 
         @dbus.service.method("com.canonical.dbusmenu", in_signature="isvu", out_signature="")
@@ -341,7 +373,12 @@ if HAS_DBUS:
             self._is_screen_locked = False
             self._screensaver_signal_connected = False
             self._last_menu_state = None
+            self._autostart_supported = False
+            self._autostart_enabled = False
+            self._autostart_busy = False
+            self._last_autostart_check = 0.0
 
+            self._refresh_autostart_sync()
             self._setup_screensaver_listener()
             self.register_tray()
             self.refresh_state()
@@ -519,7 +556,14 @@ if HAS_DBUS:
                 if session_info
                 else None
             )
-            menu_state = (is_running, desc, session_key)
+            menu_state = (
+                is_running,
+                desc,
+                session_key,
+                self._autostart_supported,
+                self._autostart_enabled,
+                self._autostart_busy,
+            )
             if icon_changed or menu_state != self._last_menu_state:
                 self._last_menu_state = menu_state
                 self.menu.notify_update()
@@ -565,6 +609,96 @@ if HAS_DBUS:
             for session in sessions.values():
                 session.reset_conversation()
             self.refresh_state()
+
+        def is_autostart_supported(self) -> bool:
+            return self._autostart_supported
+
+        def is_autostart_enabled(self) -> bool:
+            return self._autostart_supported and self._autostart_enabled
+
+        def is_autostart_busy(self) -> bool:
+            return self._autostart_busy
+
+        def _refresh_autostart_sync(self) -> bool:
+            status = get_autostart_status()
+            self._last_autostart_check = time.monotonic()
+            changed = (
+                status.supported != self._autostart_supported
+                or status.enabled != self._autostart_enabled
+            )
+            self._autostart_supported = status.supported
+            self._autostart_enabled = status.enabled
+            return changed
+
+        def refresh_autostart_if_stale(self, min_interval: float = 2.0) -> bool:
+            if self._autostart_busy:
+                return False
+            if (time.monotonic() - self._last_autostart_check) < min_interval:
+                return False
+            return self._refresh_autostart_sync()
+
+        def _notify_error(self, title: str, message: str) -> None:
+            try:
+                notif_obj = self.bus.get_object(
+                    "org.freedesktop.Notifications",
+                    "/org/freedesktop/Notifications",
+                )
+                iface = dbus.Interface(notif_obj, "org.freedesktop.Notifications")
+                iface.Notify(
+                    "UziClaw",
+                    dbus.UInt32(0),
+                    "dialog-error",
+                    title,
+                    message,
+                    dbus.Array([], signature="s"),
+                    dbus.Dictionary({}, signature="sv"),
+                    dbus.Int32(5000),
+                )
+                return
+            except Exception as e:
+                logger.debug("D-Bus notification failed, trying notify-send: %s", e)
+
+            notify_bin = shutil.which("notify-send")
+            if notify_bin:
+                try:
+                    subprocess.Popen([notify_bin, "-u", "normal", title, message])
+                except Exception as e:
+                    logger.debug("notify-send failed: %s", e)
+
+        def _finish_autostart_toggle(self, ok: bool, msg: str, status: Any) -> bool:
+            self._autostart_busy = False
+            self._autostart_supported = status.supported
+            self._autostart_enabled = status.enabled
+            self._last_autostart_check = time.monotonic()
+            if ok:
+                logger.info("%s", msg)
+            else:
+                logger.error("Failed to toggle Linux auto-start: %s", msg)
+                self._notify_error("UziClaw Auto-Start Failed", msg)
+            self.menu.notify_update()
+            return False
+
+        def toggle_autostart(self) -> None:
+            if self._autostart_busy:
+                return
+            target = not self.is_autostart_enabled()
+            logger.info("Tray clicked: Toggle Start with Linux -> %s", target)
+            self._autostart_busy = True
+            self.menu.notify_update()
+
+            def _worker():
+                ok, msg = set_autostart(target)
+                status = get_autostart_status()
+                try:
+                    GLib.idle_add(self._finish_autostart_toggle, ok, msg, status)
+                except Exception:
+                    self._finish_autostart_toggle(ok, msg, status)
+
+            threading.Thread(
+                target=_worker,
+                name="UziClawLinuxAutostart",
+                daemon=True,
+            ).start()
 
         def restart_service(self):
             logger.info("Tray clicked: Restarting uziclaw.service")
@@ -1181,6 +1315,31 @@ class WindowsTrayManager:
                     pass
         self.trigger_update()
 
+    def _is_autostart_supported(self) -> bool:
+        return is_autostart_supported()
+
+    def _is_autostart_enabled(self) -> bool:
+        return is_autostart_enabled()
+
+    def _notify_error(self, title: str, message: str) -> None:
+        if not self._icon or not self._is_running:
+            return
+        try:
+            self._icon.notify(message, title)
+        except Exception as e:
+            logger.debug("Failed to show Windows error toast: %s", e)
+
+    def toggle_autostart(self) -> None:
+        """Toggle Windows auto-start (HKCU Run) silently, notifying only on error."""
+        target = not self._is_autostart_enabled()
+        logger.info("Windows tray clicked: Toggle Start with Windows -> %s", target)
+        ok, msg = set_autostart(target)
+        if ok:
+            logger.info("%s", msg)
+        else:
+            logger.error("Failed to toggle Windows auto-start: %s", msg)
+            self._notify_error("UziClaw Auto-Start Failed", msg)
+
     def _request_main_shutdown(self, failsafe_seconds: float = 4.0) -> None:
         """Signal the main thread to shut down gracefully, with a hard-exit failsafe."""
         request_main_shutdown(failsafe_seconds=failsafe_seconds)
@@ -1262,6 +1421,12 @@ class WindowsTrayManager:
                 "Edit Configuration (.env)",
                 lambda icon, item: open_windows_config(),
                 icon_key="config",
+            ),
+            pystray.MenuItem(
+                get_autostart_label(),
+                lambda icon, item: self.toggle_autostart(),
+                checked=lambda item: self._is_autostart_enabled(),
+                visible=lambda item: self._is_autostart_supported(),
             ),
             pystray.Menu.SEPARATOR,
             _ColoredMenuItem(

@@ -74,8 +74,17 @@ class TestTrayComponent(unittest.TestCase):
             self.assertIn("Stop UziClaw", joined)
             self.assertIn("View Live Logs", joined)
             self.assertIn("Edit Configuration (.env)", joined)
+            self.assertIn("Start with Windows", joined)
             self.assertIn("Start Fresh Conversation", joined)
             self.assertIn("Autopilot", joined)
+            self.assertLess(
+                labels.index("Edit Configuration (.env)"),
+                labels.index("Start with Windows"),
+            )
+            self.assertLess(
+                labels.index("Start with Windows"),
+                labels.index("Restart UziClaw"),
+            )
             self.assertNotIn("Open Working Folder", joined)
             self.assertNotIn("Open Project Folder", joined)
             self.assertNotIn("Open Antigravity Brain", joined)
@@ -183,6 +192,28 @@ class TestTrayComponent(unittest.TestCase):
             set_tray_event_loop(None)
 
         asyncio.run(_scenario())
+
+    def test_windows_tray_toggle_autostart_silent_on_success_notifies_on_error(self):
+        """Verify autostart toggle updates silently on success and notifies only on error."""
+        tray = WindowsTrayManager()
+        mock_icon = MagicMock()
+        tray._icon = mock_icon
+        tray._is_running = True
+
+        with patch("src.tray.is_autostart_enabled", return_value=False), \
+             patch("src.tray.set_autostart", return_value=(True, "Enabled")) as mock_set:
+            tray.toggle_autostart()
+            mock_set.assert_called_once_with(True)
+            mock_icon.notify.assert_not_called()
+
+        with patch("src.tray.is_autostart_enabled", return_value=True), \
+             patch("src.tray.set_autostart", return_value=(False, "Registry write failed")) as mock_set:
+            tray.toggle_autostart()
+            mock_set.assert_called_once_with(False)
+            mock_icon.notify.assert_called_once_with(
+                "Registry write failed",
+                "UziClaw Auto-Start Failed",
+            )
 
 
 if __name__ == "__main__":

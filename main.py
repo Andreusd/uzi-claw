@@ -66,6 +66,10 @@ def setup_logging() -> None:
 
 def main() -> None:
     """Run the bot."""
+    try:
+        os.chdir(PROJECT_ROOT)
+    except OSError:
+        pass
     setup_logging()
     logger = logging.getLogger("main")
 
@@ -98,7 +102,7 @@ def main() -> None:
     logger.info("Starting UziClaw Telegram Bot...")
     try:
         app = create_application()
-        app.run_polling()
+        app.run_polling(bootstrap_retries=-1)
     except (KeyboardInterrupt, SystemExit):
         logger.info("Shutdown requested. Stopping bot...")
     finally:
