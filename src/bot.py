@@ -110,7 +110,7 @@ async def post_init(app: Application) -> None:
 
     try:
         # Start UziMesh LAN HTTP server & auto-discovery if enabled
-        await mesh_service.start(app.bot)
+        await mesh_service.start(app.bot, session_manager=session_manager)
     except Exception as e:
         logger.error("Failed to start UziMesh service: %s", e)
 

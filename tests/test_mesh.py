@@ -645,3 +645,131 @@ def test_mesh_concurrency_semaphore_and_queued_cancellation(tmp_path: Path):
             await svc.stop()
 
     asyncio.run(_scenario())
+
+
+def test_mesh_dedicated_forum_topic_continuity_overflow_and_deleted_recovery(tmp_path: Path, monkeypatch):
+    from src import mesh_server as ms_mod
+    from src.handlers.forum_helper import FORUM_TOPIC_ICONS
+    from src.session_manager import SessionManager
+
+    async def _scenario():
+        forum_id = -100999888777
+        monkeypatch.setattr(ms_mod, "FORUM_GROUP_ID", forum_id)
+
+        sm = SessionManager(db_path=tmp_path / "sessions.db")
+
+        created_topics: list[dict] = []
+        next_topic_id = [500]
+        deleted_topics: set[int] = set()
+        sent_calls: list[dict] = []
+        edited_calls: list[str] = []
+
+        async def _fake_create_topic(**kwargs):
+            tid = next_topic_id[0]
+            next_topic_id[0] += 1
+            created_topics.append({"tid": tid, **kwargs})
+            t = MagicMock()
+            t.message_thread_id = tid
+            return t
+
+        async def _fake_send_message(chat_id, text, **kwargs):
+            tid = kwargs.get("message_thread_id")
+            if tid in deleted_topics:
+                from telegram.error import BadRequest
+                raise BadRequest("Message thread not found")
+            sent_calls.append({"chat_id": chat_id, "thread_id": tid, "text": text})
+            msg = MagicMock()
+            msg.chat_id = chat_id
+            async def _fake_edit(edit_text, **ek):
+                edited_calls.append(edit_text)
+                return msg
+            msg.edit_text = AsyncMock(side_effect=_fake_edit)
+            return msg
+
+        fake_bot = MagicMock()
+        fake_bot.create_forum_topic = AsyncMock(side_effect=_fake_create_topic)
+        fake_bot.unpin_all_forum_topic_messages = AsyncMock()
+        fake_bot.send_message = AsyncMock(side_effect=_fake_send_message)
+
+        long_response = "Detailed answer: " + ("X" * 4300) + " TAIL_MARKER"
+        svc = MeshService(
+            enabled=True,
+            node_name="fedora",
+            token="tok-topic",
+            bind_host="127.0.0.1",
+            port=0,
+            discovery_enabled=False,
+            allowed_subnets=["127.0.0.1/32"],
+            notify_telegram=True,
+            notify_chat_id=forum_id,
+            peers_file=tmp_path / "none.json",
+            peers_cache_file=tmp_path / "cache.json",
+            runner_factory=lambda: FakeRunner(delay=0.01, response=long_response),
+        )
+        await svc.start(bot=fake_bot, session_manager=sm)
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                def _post(payload: dict):
+                    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+                    hdrs = build_hmac_headers("POST", "/v1/tasks", raw, "tok-topic")
+                    hdrs["Content-Type"] = "application/json"
+                    return client.post(f"http://127.0.0.1:{svc.port}/v1/tasks", headers=hdrs, content=raw)
+
+                # 1. First turn creates a dedicated topic with AI icon & peer prefix, keeps overflow in same topic
+                r1 = await _post({
+                    "from_node": "andreusd-yoga",
+                    "prompt": "Inspect autostart implementation",
+                    "cwd": "/tmp/project",
+                    "wait_seconds": 5,
+                })
+                assert r1.status_code == 200
+                cid = r1.json()["conversation_id"]
+                assert cid == "conv-mesh-123"
+
+                assert len(created_topics) == 1
+                assert created_topics[0]["tid"] == 500
+                assert created_topics[0]["name"].startswith("[andreusd-yoga] ")
+                assert created_topics[0]["icon_custom_emoji_id"] == FORUM_TOPIC_ICONS["ai"]
+
+                # Both start message and overflow finish chunks targeted thread_id=500 (never General)
+                assert len(sent_calls) >= 2
+                assert all(c["thread_id"] == 500 for c in sent_calls)
+                assert any("TAIL_MARKER" in c["text"] for c in sent_calls)
+
+                # Session manager bound (forum_id, 500) -> conv-mesh-123 + cwd for interactive user replies
+                bound_session = sm.get_session(forum_id, 500)
+                assert bound_session.conversation_id == "conv-mesh-123"
+                assert bound_session.forum_topic_id == 500
+                assert bound_session.cwd == "/tmp/project"
+                assert sm.find_topic_for_conversation("conv-mesh-123") == 500
+
+                # 2. Follow-up turn with same conversation_id reuses topic 500 (no new topic created)
+                prev_send_count = len(sent_calls)
+                r2 = await _post({
+                    "from_node": "andreusd-yoga",
+                    "prompt": "Follow up question",
+                    "conversation_id": "conv-mesh-123",
+                    "wait_seconds": 5,
+                })
+                assert r2.status_code == 200
+                assert len(created_topics) == 1
+                assert all(c["thread_id"] == 500 for c in sent_calls[prev_send_count:])
+
+                # 3. If user deleted topic 500 in Telegram, next follow-up recreates topic 501 cleanly
+                deleted_topics.add(500)
+                prev_send_count = len(sent_calls)
+                r3 = await _post({
+                    "from_node": "andreusd-yoga",
+                    "prompt": "After topic deletion",
+                    "conversation_id": "conv-mesh-123",
+                    "wait_seconds": 5,
+                })
+                assert r3.status_code == 200
+                assert len(created_topics) == 2
+                assert created_topics[1]["tid"] == 501
+                assert all(c["thread_id"] == 501 for c in sent_calls[prev_send_count:])
+                assert sm.get_session(forum_id, 501).conversation_id == "conv-mesh-123"
+        finally:
+            await svc.stop()
+
+    asyncio.run(_scenario())

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import inspect
 import json
 import logging
 import os
@@ -92,6 +93,7 @@ class MeshJob:
     task: Optional[asyncio.Task] = field(default=None, repr=False)
     done_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     telegram_messages: list[Any] = field(default_factory=list, repr=False)
+    forum_topics: dict[int, int] = field(default_factory=dict, repr=False)
 
     def to_dict(self, node_name: str) -> dict[str, Any]:
         return {
@@ -271,6 +273,7 @@ class MeshService:
         peers_cache_file: Optional[Path] = None,
         runner_factory: Optional[Callable[[], AntigravityRunner]] = None,
         max_concurrent_jobs: Optional[int] = None,
+        session_manager: Optional[Any] = None,
     ):
         self.enabled = MESH_ENABLED if enabled is None else enabled
         self.node_name = (MESH_NODE_NAME if node_name is None else node_name).strip().lower()
@@ -296,6 +299,7 @@ class MeshService:
 
         self.os_name = platform.system().lower()
         self._bot: Any = None
+        self._session_manager: Any = session_manager
         self._app: Optional[web.Application] = None
         self._runner: Optional[web.AppRunner] = None
         self._site: Optional[web.TCPSite] = None
@@ -307,6 +311,8 @@ class MeshService:
         self._discovered_peers: dict[str, PeerInfo] = {}
         self._jobs: dict[str, MeshJob] = {}
         self._seen_nonces: dict[str, float] = {}
+        self._forum_chat_cache: dict[int, bool] = {}
+        self._conv_topics: dict[tuple[int, str], int] = {}
         self._job_semaphore: Optional[asyncio.Semaphore] = None
         self._job_semaphore_loop: Optional[object] = None
         self._cached_lan_ips: list[str] = []
@@ -353,7 +359,7 @@ class MeshService:
     # Lifecycle
     # ------------------------------------------------------------------
 
-    async def start(self, bot: Any = None) -> bool:
+    async def start(self, bot: Any = None, session_manager: Any = None) -> bool:
         """Start the aiohttp server and optional UDP LAN auto-discovery."""
         if not self.enabled:
             logger.info("UziMesh is disabled (MESH_ENABLED=false).")
@@ -367,6 +373,8 @@ class MeshService:
             return True
 
         self._bot = bot
+        if session_manager is not None:
+            self._session_manager = session_manager
         self._started_at = time.time()
 
         app = web.Application(middlewares=[self._security_middleware])
@@ -856,6 +864,141 @@ class MeshService:
                 pass
         return chat_ids
 
+    async def _is_forum_chat(self, chat_id: int) -> bool:
+        """Return True if chat_id is a Telegram forum supergroup supporting dedicated topics."""
+        if FORUM_GROUP_ID is not None and chat_id == FORUM_GROUP_ID:
+            return True
+        if chat_id in self._forum_chat_cache:
+            return self._forum_chat_cache[chat_id]
+        is_forum = False
+        if self._bot is not None:
+            get_chat = getattr(self._bot, "get_chat", None)
+            if callable(get_chat):
+                try:
+                    res = get_chat(chat_id)
+                    chat_obj = await res if inspect.isawaitable(res) else res
+                    is_forum = getattr(chat_obj, "is_forum", False) is True
+                except Exception as e:
+                    logger.debug("Could not inspect chat %s for forum support: %s", chat_id, e)
+        self._forum_chat_cache[chat_id] = is_forum
+        return is_forum
+
+    def _build_mesh_topic_name(self, job: MeshJob) -> str:
+        """Build a clean Telegram forum topic title prefixed with the originating peer node."""
+        from .handlers.forum_helper import generate_topic_name
+
+        prefix = f"[{job.from_node}] "
+        summary = generate_topic_name(job.prompt, default_prefix="UziMesh")
+        title = f"{prefix}{summary}"
+        if len(title) > 128:
+            title = title[:125] + "..."
+        return title
+
+    def _remember_conv_topic(self, chat_id: int, conversation_id: str, thread_id: int) -> None:
+        if not conversation_id or thread_id <= 1:
+            return
+        if len(self._conv_topics) >= 500:
+            self._conv_topics.pop(next(iter(self._conv_topics)), None)
+        self._conv_topics[(chat_id, conversation_id)] = thread_id
+
+    def _find_existing_mesh_topic(self, chat_id: int, conversation_id: Optional[str]) -> Optional[int]:
+        if not conversation_id:
+            return None
+        cached = self._conv_topics.get((chat_id, conversation_id))
+        if cached and cached > 1:
+            return cached
+        if self._session_manager is not None:
+            finder = getattr(self._session_manager, "find_topic_for_conversation", None)
+            if callable(finder):
+                try:
+                    found = finder(conversation_id)
+                    if isinstance(found, int) and found > 1:
+                        self._remember_conv_topic(chat_id, conversation_id, found)
+                        return found
+                except Exception as e:
+                    logger.debug("Error looking up topic for mesh conversation %s: %s", conversation_id, e)
+        return None
+
+    async def _create_mesh_topic(self, chat_id: int, job: MeshJob) -> Optional[int]:
+        from .handlers.forum_helper import (
+            FORUM_TOPIC_ICONS,
+            create_forum_topic_with_retry,
+            unpin_topic_messages_quietly,
+        )
+
+        topic_name = self._build_mesh_topic_name(job)
+        topic = await create_forum_topic_with_retry(
+            bot=self._bot,
+            chat_id=chat_id,
+            name=topic_name,
+            icon_custom_emoji_id=FORUM_TOPIC_ICONS["ai"],
+        )
+        thread_id = getattr(topic, "message_thread_id", None) if topic else None
+        if isinstance(thread_id, int) and thread_id > 1:
+            await unpin_topic_messages_quietly(self._bot, chat_id, thread_id)
+            if job.conversation_id:
+                self._remember_conv_topic(chat_id, job.conversation_id, thread_id)
+            return thread_id
+        return None
+
+    async def _resolve_or_create_mesh_topic(self, chat_id: int, job: MeshJob) -> tuple[Optional[int], bool]:
+        """Return (thread_id, was_reused) for a forum chat, or (None, False) for non-forum chats."""
+        if not await self._is_forum_chat(chat_id):
+            return None, False
+        existing = self._find_existing_mesh_topic(chat_id, job.conversation_id)
+        if existing is not None:
+            return existing, True
+        created = await self._create_mesh_topic(chat_id, job)
+        return created, False
+
+    def _bind_mesh_session(self, job: MeshJob) -> None:
+        """Link created/reused forum topics to the mesh job's conversation so users can reply directly."""
+        if not job.forum_topics:
+            return
+        for cid, thread_id in job.forum_topics.items():
+            if job.conversation_id:
+                self._remember_conv_topic(cid, job.conversation_id, thread_id)
+            if self._session_manager is not None:
+                try:
+                    session = self._session_manager.get_session(cid, thread_id)
+                    changed = False
+                    if job.conversation_id and session.conversation_id != job.conversation_id:
+                        session.conversation_id = job.conversation_id
+                        changed = True
+                    if session.forum_topic_id != thread_id:
+                        session.forum_topic_id = thread_id
+                        changed = True
+                    if job.cwd and session.cwd != job.cwd:
+                        session.cwd = job.cwd
+                        changed = True
+                    if changed:
+                        self._session_manager.save_session(session)
+                except Exception as e:
+                    logger.debug("Failed to bind mesh session for %s:%s: %s", cid, thread_id, e)
+
+    async def _send_mesh_chunks(
+        self,
+        chat_id: int,
+        chunks: list[str],
+        thread_id: Optional[int],
+        markup: Any,
+    ) -> Optional[Any]:
+        last_msg = None
+        for idx, chunk in enumerate(chunks):
+            is_last = idx == len(chunks) - 1
+            msg = await safe_send(
+                self._bot,
+                chat_id=chat_id,
+                text=chunk,
+                thread_id=thread_id,
+                reply_markup=markup if is_last else None,
+                parse_mode="HTML",
+            )
+            if msg is None:
+                return None if idx == 0 else last_msg
+            last_msg = msg
+        return last_msg
+
     async def _notify_job_started(self, job: MeshJob) -> None:
         if not self.notify_telegram or not self._bot:
             return
@@ -881,20 +1024,21 @@ class MeshService:
         )
         for cid in chat_ids:
             try:
-                last_msg = None
-                for idx, chunk in enumerate(chunks):
-                    is_last = idx == len(chunks) - 1
-                    msg = await safe_send(
-                        self._bot,
-                        chat_id=cid,
-                        text=chunk,
-                        reply_markup=markup if is_last else None,
-                        parse_mode="HTML",
-                    )
-                    if msg:
-                        last_msg = msg
+                thread_id, was_reused = await self._resolve_or_create_mesh_topic(cid, job)
+                last_msg = await self._send_mesh_chunks(cid, chunks, thread_id, markup)
+
+                # If a reused forum topic was manually deleted in Telegram, recreate it and retry once
+                if last_msg is None and was_reused and thread_id is not None:
+                    if job.conversation_id:
+                        self._conv_topics.pop((cid, job.conversation_id), None)
+                    thread_id = await self._create_mesh_topic(cid, job)
+                    if thread_id is not None:
+                        last_msg = await self._send_mesh_chunks(cid, chunks, thread_id, markup)
+
+                if thread_id is not None:
+                    job.forum_topics[cid] = thread_id
                 if last_msg:
-                    job.telegram_messages.append((cid, last_msg))
+                    job.telegram_messages.append((cid, thread_id, last_msg))
             except Exception as e:
                 logger.debug("Failed to send mesh start notification to chat %s: %s", cid, e)
 
@@ -935,16 +1079,27 @@ class MeshService:
         chunks = _format_mesh_notification_chunks(header_html=header, sections=sections)
 
         for entry in job.telegram_messages:
-            if isinstance(entry, tuple) and len(entry) == 2:
+            thread_id: Optional[int] = None
+            if isinstance(entry, tuple) and len(entry) == 3:
+                cid, thread_id, msg = entry
+            elif isinstance(entry, tuple) and len(entry) == 2:
                 cid, msg = entry
+                thread_id = job.forum_topics.get(cid)
             else:
                 msg = entry
                 cid = getattr(msg, "chat_id", None)
+                thread_id = job.forum_topics.get(cid) if cid is not None else None
             try:
                 await safe_edit(msg, chunks[0], parse_mode="HTML", reply_markup=None)
                 if len(chunks) > 1 and self._bot and cid is not None:
                     for extra_chunk in chunks[1:]:
-                        await safe_send(self._bot, chat_id=cid, text=extra_chunk, parse_mode="HTML")
+                        await safe_send(
+                            self._bot,
+                            chat_id=cid,
+                            text=extra_chunk,
+                            thread_id=thread_id,
+                            parse_mode="HTML",
+                        )
             except Exception as e:
                 logger.debug("Failed to update mesh finish notification: %s", e)
 
@@ -962,37 +1117,64 @@ class MeshService:
 
         try:
             await self._notify_job_started(job)
+            self._bind_mesh_session(job)
 
             # In case it was cancelled while sending notification
             if job.status == "cancelled":
                 return
+
+            primary_session = None
+            if self._session_manager is not None and job.forum_topics:
+                primary_cid, primary_tid = next(iter(job.forum_topics.items()))
+                try:
+                    primary_session = self._session_manager.get_session(primary_cid, primary_tid)
+                except Exception as e:
+                    logger.debug("Could not fetch session for mesh topic %s:%s: %s", primary_cid, primary_tid, e)
+
+            class _NoOpLock:
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, exc_type, exc, tb):
+                    return False
 
             full_prompt = self._build_mesh_prompt(job)
             sem = self._get_job_semaphore()
             async with sem:
                 if job.status == "cancelled":
                     return
-                result = await runner.run(
-                    prompt=full_prompt,
-                    conversation_id=job.conversation_id,
-                    cwd=job.cwd or DEFAULT_WORKSPACE,
-                    autopilot=AUTOPILOT_DEFAULT,
-                    mode=DEFAULT_MODE or None,
-                    model=DEFAULT_MODEL or None,
-                    effort=DEFAULT_EFFORT or None,
-                )
-                if job.status == "cancelled" or result.get("status") == "CANCELLED":
-                    job.status = "cancelled"
-                    job.error = result.get("error") or "Cancelled"
-                elif result.get("status") == "SUCCESS":
-                    job.status = "done"
-                    job.response = str(result.get("response") or "")
-                    if result.get("conversation_id"):
-                        job.conversation_id = str(result["conversation_id"])
-                else:
-                    job.status = "error"
-                    job.error = str(result.get("error") or "Execution failed")
-                    job.response = str(result.get("response") or "")
+                session_lock = primary_session.lock if primary_session is not None else _NoOpLock()
+                async with session_lock:
+                    if job.status == "cancelled":
+                        return
+                    if primary_session is not None:
+                        primary_session.is_busy = True
+                    try:
+                        result = await runner.run(
+                            prompt=full_prompt,
+                            conversation_id=job.conversation_id,
+                            cwd=job.cwd or (primary_session.cwd if primary_session is not None else None) or DEFAULT_WORKSPACE,
+                            autopilot=AUTOPILOT_DEFAULT,
+                            mode=DEFAULT_MODE or None,
+                            model=DEFAULT_MODEL or None,
+                            effort=DEFAULT_EFFORT or None,
+                        )
+                        if result.get("conversation_id"):
+                            job.conversation_id = str(result["conversation_id"])
+                        if job.status == "cancelled" or result.get("status") == "CANCELLED":
+                            job.status = "cancelled"
+                            job.error = result.get("error") or "Cancelled"
+                        elif result.get("status") == "SUCCESS":
+                            job.status = "done"
+                            job.response = str(result.get("response") or "")
+                        else:
+                            job.status = "error"
+                            job.error = str(result.get("error") or "Execution failed")
+                            job.response = str(result.get("response") or "")
+                        self._bind_mesh_session(job)
+                    finally:
+                        if primary_session is not None:
+                            primary_session.is_busy = False
         except asyncio.CancelledError:
             job.status = "cancelled"
             job.error = job.error or "Cancelled"
