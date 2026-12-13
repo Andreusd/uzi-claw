@@ -28,7 +28,9 @@ from .forum_helper import (
     create_forum_topic_with_retry,
     unpin_topic_messages_quietly,
     generate_topic_name,
+    apply_topic_name_prefix,
     get_topic_icon_id,
+    group_routed,
 )
 
 logger = logging.getLogger(__name__)
@@ -78,6 +80,7 @@ BOT_COMMANDS = [
 
 
 @restricted
+@group_routed
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Send welcome and overview message."""
     user = update.effective_user
@@ -115,12 +118,14 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 @restricted
+@group_routed
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Show detailed help message."""
     await cmd_start(update, context)
 
 
 @restricted
+@group_routed
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Display active session status and environment."""
     msg = update.effective_message
@@ -167,6 +172,7 @@ def _get_usage_func():
 
 
 @restricted
+@group_routed
 async def cmd_usage(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Show quota and usage limits equivalent to agy /usage."""
     msg = update.effective_message
@@ -202,6 +208,7 @@ async def cmd_usage(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 @restricted
+@group_routed
 async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Show the sender's numeric Telegram User ID."""
     user = update.effective_user
@@ -213,6 +220,7 @@ async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 @restricted
+@group_routed
 async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Start a new conversation turn with topic isolation."""
     msg = update.effective_message
@@ -226,7 +234,7 @@ async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     # 1. In General topic of a forum supergroup:
     if is_general:
-        topic_name = f"Nova Conversa {now_str}"
+        topic_name = apply_topic_name_prefix(f"Nova Conversa {now_str}")
         topic = await create_forum_topic_with_retry(
             bot=context.bot,
             chat_id=chat.id,
@@ -284,7 +292,7 @@ async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await safe_reply(msg, "⚠️ A terminal command is currently running. Please /cancel it first.")
         return
 
-    topic_name = f"Nova Conversa {now_str}"
+    topic_name = apply_topic_name_prefix(f"Nova Conversa {now_str}")
     topic = await create_forum_topic_with_retry(
         bot=context.bot,
         chat_id=chat.id,
@@ -313,6 +321,7 @@ async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 @restricted
+@group_routed
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Cancel currently executing command/turn."""
     msg = update.effective_message
@@ -404,6 +413,7 @@ async def interrupt_session(
 
 
 @restricted
+@group_routed
 async def cmd_interrupt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Interrupt currently executing prompt (equivalent to pressing Esc in agy CLI / sending SIGINT)."""
     msg = update.effective_message
@@ -449,6 +459,7 @@ async def handle_interrupt_callback(update: Update, context: ContextTypes.DEFAUL
 
 
 @restricted
+@group_routed
 async def cmd_device(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Display host device statistics including battery, CPU, RAM, disk, and uptime."""
     msg = update.effective_message
@@ -464,6 +475,7 @@ cmd_stats = cmd_device
 
 
 @restricted
+@group_routed
 async def cmd_cd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Change the working directory."""
     msg = update.effective_message
@@ -488,6 +500,7 @@ async def cmd_cd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 @restricted
+@group_routed
 async def cmd_autopilot(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Toggle tool auto-approval (--dangerously-skip-permissions)."""
     msg = update.effective_message
@@ -514,6 +527,7 @@ async def cmd_autopilot(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 @restricted
+@group_routed
 async def cmd_mode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Set execution mode: plan, accept-edits, or clear."""
     msg = update.effective_message
@@ -539,6 +553,7 @@ async def cmd_mode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 @restricted
+@group_routed
 async def cmd_recent(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """List recent Antigravity CLI conversations."""
     msg = update.effective_message
@@ -566,6 +581,7 @@ async def cmd_recent(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 
 @restricted
+@group_routed
 async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Resume a specific conversation ID or recent conversation index with history dump and topic reuse."""
     msg = update.effective_message
@@ -654,7 +670,9 @@ async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             # Topic does NOT exist yet. Only create one if FORUM_GROUP_ID is configured.
             if FORUM_GROUP_ID and context and getattr(context, "bot", None):
                 first_prompt = session_manager.get_conversation_first_prompt(cid)
-                topic_name = generate_topic_name(first_prompt or f"Conversa {cid[:8]}", default_prefix="PC CLI")
+                topic_name = apply_topic_name_prefix(
+                    generate_topic_name(first_prompt or f"Conversa {cid[:8]}", default_prefix="PC CLI")
+                )
                 icon_id = get_topic_icon_id(first_prompt)
                 topic = await create_forum_topic_with_retry(
                     bot=context.bot,
@@ -781,6 +799,7 @@ class ResumeCommandHandler(SuffixCommandHandler):
 
 
 @restricted
+@group_routed
 async def handle_unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Fallback handler for commands starting with /."""
     msg = update.effective_message
@@ -797,6 +816,7 @@ async def handle_unknown_command(update: Update, context: ContextTypes.DEFAULT_T
 
 
 @restricted
+@group_routed
 async def cmd_restart(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Restart the UziClaw service."""
     msg = update.effective_message
@@ -827,6 +847,7 @@ async def cmd_restart(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 
 @restricted
+@group_routed
 async def cmd_shutdown(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Completely stop/shutdown the UziClaw service."""
     msg = update.effective_message
@@ -875,6 +896,7 @@ async def cmd_shutdown(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 @restricted
+@group_routed
 async def cmd_mesh(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Show UziMesh LAN status, discovered/static peers, and active remote jobs."""
     msg = update.effective_message

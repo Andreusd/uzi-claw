@@ -16,6 +16,7 @@ from ..scheduler import (
     parse_relative_time,
 )
 from .commands import get_session_from_update
+from .forum_helper import group_routed
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,7 @@ def _get_schedule_store():
 
 
 @restricted
+@group_routed
 async def cmd_schedules(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """View and manage scheduled tasks programmatically (no LLM invocation)."""
     msg = update.effective_message
@@ -70,6 +72,7 @@ async def cmd_schedules(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 @restricted
+@group_routed
 async def cmd_cancel_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Cancel a scheduled task by ID programmatically (zero LLM)."""
     msg = update.effective_message
@@ -97,6 +100,7 @@ async def cmd_cancel_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 @restricted
+@group_routed
 async def cmd_run_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Trigger a scheduled task immediately for testing."""
     msg = update.effective_message
@@ -124,6 +128,7 @@ async def cmd_run_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 
 @restricted
+@group_routed
 async def cmd_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Create a scheduled task directly without invoking LLM."""
     msg = update.effective_message

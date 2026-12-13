@@ -160,6 +160,15 @@ class SessionManager:
                         CREATE INDEX IF NOT EXISTS idx_sessions_conversation_id
                         ON sessions(conversation_id);
                     """)
+                    conn.execute("""
+                        CREATE TABLE IF NOT EXISTS topic_ownership (
+                            chat_id INTEGER NOT NULL,
+                            thread_id INTEGER NOT NULL,
+                            owner TEXT NOT NULL,
+                            updated_at REAL NOT NULL,
+                            PRIMARY KEY (chat_id, thread_id)
+                        );
+                    """)
                     # Migration check in case table exists without forum_topic_id
                     cursor = conn.cursor()
                     cursor.execute("PRAGMA table_info(sessions)")
@@ -211,10 +220,87 @@ class SessionManager:
                             int(session.forum_topic_id) if isinstance(session.forum_topic_id, (int, float)) else None,
                         ),
                     )
+                    if isinstance(session.thread_id, int) and not isinstance(session.thread_id, bool) and session.thread_id > 1:
+                        conn.execute(
+                            """
+                            INSERT INTO topic_ownership (chat_id, thread_id, owner, updated_at)
+                            VALUES (?, ?, 'self', ?)
+                            ON CONFLICT(chat_id, thread_id) DO UPDATE SET
+                                owner='self',
+                                updated_at=excluded.updated_at
+                            """,
+                            (session.chat_id, session.thread_id, time.time()),
+                        )
             finally:
                 conn.close()
         except Exception as e:
             logger.error("Failed to save session state to DB: %s", e)
+
+    def get_topic_owner(self, chat_id: int, thread_id: Optional[int]) -> Optional[str]:
+        """
+        Return topic ownership status for a forum topic:
+        - 'self' if this bot owns the topic (recorded in topic_ownership or existing sessions row)
+        - 'other' if another bot owns the topic
+        - None if unknown
+        """
+        if not isinstance(thread_id, int) or isinstance(thread_id, bool) or thread_id <= 1:
+            return None
+        try:
+            conn = self._connect()
+            try:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT owner FROM topic_ownership WHERE chat_id = ? AND thread_id = ?",
+                    (chat_id, thread_id),
+                )
+                row = cursor.fetchone()
+                if row and row[0] in ("self", "other"):
+                    return str(row[0])
+
+                key = self._session_key(chat_id, thread_id)
+                cursor.execute("SELECT 1 FROM sessions WHERE session_key = ? LIMIT 1", (key,))
+                if cursor.fetchone() is not None:
+                    return "self"
+            finally:
+                conn.close()
+        except Exception as e:
+            logger.error("Failed to query topic ownership for %s:%s: %s", chat_id, thread_id, e)
+        return None
+
+    def is_topic_owned(self, chat_id: int, thread_id: Optional[int]) -> bool:
+        """Return True if this bot owns the given forum topic."""
+        return self.get_topic_owner(chat_id, thread_id) == "self"
+
+    def mark_topic_owner(self, chat_id: int, thread_id: int, owner: str = "self") -> None:
+        """Persist topic ownership ('self' or 'other') in SQLite."""
+        if not isinstance(thread_id, int) or isinstance(thread_id, bool) or thread_id <= 1:
+            return
+        if owner not in ("self", "other"):
+            raise ValueError(f"Invalid topic owner value: {owner!r}")
+        try:
+            conn = self._connect()
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT INTO topic_ownership (chat_id, thread_id, owner, updated_at)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(chat_id, thread_id) DO UPDATE SET
+                            owner=excluded.owner,
+                            updated_at=excluded.updated_at
+                        """,
+                        (chat_id, thread_id, owner, time.time()),
+                    )
+            finally:
+                conn.close()
+        except Exception as e:
+            logger.error("Failed to persist topic ownership (%s:%s -> %s): %s", chat_id, thread_id, owner, e)
+
+    def claim_topic(self, chat_id: int, thread_id: int) -> SessionState:
+        """Mark a forum topic as owned by this bot, persist its session, and return it."""
+        session = self.get_session(chat_id, thread_id)
+        self.save_session(session)
+        return session
 
     def _load_session(self, chat_id: int, thread_id: Optional[int] = None) -> Optional[SessionState]:
         """Load session state from SQLite if exists."""

@@ -597,14 +597,17 @@ class SchedulerService:
         if is_forum_chat and target_thread_id is None:
             try:
                 from .handlers.forum_helper import (
+                    apply_topic_name_prefix,
                     create_forum_topic_with_retry,
                     generate_topic_name,
                     get_topic_icon_id,
                     unpin_topic_messages_quietly,
                 )
-                topic_name = generate_topic_name(
-                    job.human_desc or job.prompt,
-                    default_prefix=f"⏰ Tarefa #{job.id}",
+                topic_name = apply_topic_name_prefix(
+                    generate_topic_name(
+                        job.human_desc or job.prompt,
+                        default_prefix=f"⏰ Tarefa #{job.id}",
+                    )
                 )
                 icon_id = get_topic_icon_id(job.human_desc or job.prompt)
                 topic = await create_forum_topic_with_retry(
@@ -616,6 +619,8 @@ class SchedulerService:
                 if topic and hasattr(topic, "message_thread_id"):
                     target_thread_id = topic.message_thread_id
                     self.store.update_schedule_topic(job.id, target_thread_id)
+                    if self._session_manager and hasattr(self._session_manager, "claim_topic"):
+                        self._session_manager.claim_topic(job.chat_id, target_thread_id)
                     await unpin_topic_messages_quietly(self._bot, job.chat_id, target_thread_id)
             except Exception as e:
                 logger.error("Failed to create dedicated forum topic for scheduled job #%d: %s", job.id, e)

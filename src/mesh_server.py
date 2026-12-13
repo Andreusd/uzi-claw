@@ -884,11 +884,13 @@ class MeshService:
         return is_forum
 
     def _build_mesh_topic_name(self, job: MeshJob) -> str:
-        """Build a clean Telegram forum topic title prefixed with the originating peer node."""
-        from .handlers.forum_helper import generate_topic_name
+        """Build a compact Telegram forum topic title like '[D->F] Prompt summary'."""
+        from .handlers import forum_helper as fh
 
-        prefix = f"[{job.from_node}] "
-        summary = generate_topic_name(job.prompt, default_prefix="UziMesh")
+        from_abbr = fh.abbreviate_node_name(job.from_node)
+        to_abbr = fh.abbreviate_node_name(self.node_name, topic_prefix=fh.TOPIC_NAME_PREFIX or None)
+        prefix = f"[{from_abbr}->{to_abbr}] "
+        summary = fh.generate_topic_name(job.prompt, default_prefix="UziMesh")
         title = f"{prefix}{summary}"
         if len(title) > 128:
             title = title[:125] + "..."
@@ -935,6 +937,11 @@ class MeshService:
         )
         thread_id = getattr(topic, "message_thread_id", None) if topic else None
         if isinstance(thread_id, int) and thread_id > 1:
+            if self._session_manager is not None and hasattr(self._session_manager, "claim_topic"):
+                try:
+                    self._session_manager.claim_topic(chat_id, thread_id)
+                except Exception as e:
+                    logger.debug("Failed to claim mesh topic %s:%s: %s", chat_id, thread_id, e)
             await unpin_topic_messages_quietly(self._bot, chat_id, thread_id)
             if job.conversation_id:
                 self._remember_conv_topic(chat_id, job.conversation_id, thread_id)

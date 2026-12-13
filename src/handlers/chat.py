@@ -1,6 +1,7 @@
 """Chat messages, media processing, terminal execution, and LLM interaction handlers for UziClaw."""
 
 import asyncio
+from datetime import datetime
 import logging
 import platform
 import re
@@ -30,6 +31,7 @@ from .commands import get_session_from_update
 from .forum_helper import (
     is_forum_general_chat,
     generate_topic_name,
+    apply_topic_name_prefix,
     format_user_prompt_preview,
     get_topic_icon_id,
     detect_topic_icon_from_prompt,
@@ -38,6 +40,9 @@ from .forum_helper import (
     create_forum_topic_with_retry,
     edit_forum_topic_with_retry,
     unpin_topic_messages_quietly,
+    evaluate_group_routing,
+    group_routed,
+    strip_bot_mention,
 )
 
 logger = logging.getLogger(__name__)
@@ -109,13 +114,23 @@ def build_prompt_with_context(
     return f"{context_prefix}{prompt_text}"
 
 
-async def prepare_prompt_from_messages(messages: list[Message], context: ContextTypes.DEFAULT_TYPE) -> tuple[str, str]:
+async def prepare_prompt_from_messages(
+    messages: list[Message],
+    context: ContextTypes.DEFAULT_TYPE,
+    strip_bot_username: Optional[str] = None,
+) -> tuple[str, str]:
     """
     Extract prompt text and handle media downloads for one or more messages (including albums/media groups).
     Returns (prompt_text, initial_status_description) or ("", "") if unsupported.
     """
     if not messages:
         return "", ""
+
+    def _clean_text(raw: Any) -> str:
+        text = raw.strip() if isinstance(raw, str) else ""
+        if text and strip_bot_username:
+            return strip_bot_mention(text, strip_bot_username)
+        return text
 
     # Single message flow
     if len(messages) == 1:
@@ -126,7 +141,7 @@ async def prepare_prompt_from_messages(messages: list[Message], context: Context
             filename = f"voice_{msg.message_id}_{file_id[:8]}.ogg"
             local_path = MEDIA_DIR / filename
             await download_telegram_file_with_retry(context.bot, file_id, local_path)
-            caption = msg.caption.strip() if msg.caption else ""
+            caption = _clean_text(msg.caption)
             caption_part = f"\nUser's note: {caption}" if caption else ""
             prompt_text = (
                 f"[Attached Voice Note: {local_path} (Use view_file to inspect/listen)]\n\n"
@@ -141,7 +156,7 @@ async def prepare_prompt_from_messages(messages: list[Message], context: Context
             filename = f"photo_{msg.message_id}_{file_id[:8]}.jpg"
             local_path = MEDIA_DIR / filename
             await download_telegram_file_with_retry(context.bot, file_id, local_path)
-            caption = msg.caption.strip() if msg.caption else ""
+            caption = _clean_text(msg.caption)
             user_request = caption if caption else "Please inspect the attached image and assist me with it."
             prompt_text = (
                 f"[Attached Image: {local_path} (Use view_file to inspect)]\n\n"
@@ -156,7 +171,7 @@ async def prepare_prompt_from_messages(messages: list[Message], context: Context
             filename = f"audio_{msg.message_id}_{file_id[:8]}{orig_ext}"
             local_path = MEDIA_DIR / filename
             await download_telegram_file_with_retry(context.bot, file_id, local_path)
-            caption = msg.caption.strip() if msg.caption else ""
+            caption = _clean_text(msg.caption)
             caption_part = f"\nUser's note: {caption}" if caption else ""
             prompt_text = (
                 f"[Attached Audio File: {local_path} (Use view_file to inspect/listen)]\n\n"
@@ -172,7 +187,7 @@ async def prepare_prompt_from_messages(messages: list[Message], context: Context
             filename = f"doc_{msg.message_id}_{safe_name}"
             local_path = MEDIA_DIR / filename
             await download_telegram_file_with_retry(context.bot, file_id, local_path)
-            caption = msg.caption.strip() if msg.caption else ""
+            caption = _clean_text(msg.caption)
             user_request = caption if caption else f"Please inspect the attached file ({orig_name})."
             prompt_text = (
                 f"[Attached Document: {local_path} (Use view_file to inspect)]\n\n"
@@ -189,7 +204,7 @@ async def prepare_prompt_from_messages(messages: list[Message], context: Context
             filename = f"video_{msg.message_id}_{file_id[:8]}{orig_ext}"
             local_path = MEDIA_DIR / filename
             await download_telegram_file_with_retry(context.bot, file_id, local_path)
-            caption = msg.caption.strip() if msg.caption else ""
+            caption = _clean_text(msg.caption)
             user_request = caption if caption else "Please inspect the attached video and assist me with it."
             prompt_text = (
                 f"[Attached Video: {local_path} (Use view_file to inspect)]\n\n"
@@ -199,12 +214,14 @@ async def prepare_prompt_from_messages(messages: list[Message], context: Context
 
         # 6. Plain text
         if msg.text:
-            return msg.text.strip(), "🤖 *UziClaw:* Initializing..."
+            cleaned_text = _clean_text(msg.text)
+            if cleaned_text:
+                return cleaned_text, "🤖 *UziClaw:* Initializing..."
 
         return "", ""
 
     # Multiple messages in an album / media group:
-    captions = [m.caption.strip() for m in messages if m.caption and m.caption.strip()]
+    captions = [c for m in messages if (c := _clean_text(m.caption))]
     combined_caption = "\n".join(captions)
 
     download_tasks = []
@@ -235,7 +252,7 @@ async def prepare_prompt_from_messages(messages: list[Message], context: Context
 
     if not download_tasks:
         # Fallback to plain text if any message had text
-        combined_text = "\n".join(m.text.strip() for m in messages if m.text and m.text.strip())
+        combined_text = "\n".join(t for m in messages if (t := _clean_text(m.text)))
         if combined_text:
             return combined_text, "🤖 *UziClaw:* Initializing..."
         return "", ""
@@ -286,6 +303,7 @@ async def prepare_prompt_from_message(update: Update, context: ContextTypes.DEFA
 
 
 @restricted
+@group_routed
 async def cmd_terminal(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Toggle or switch direct terminal mode (no LLM)."""
     msg = update.effective_message
@@ -325,6 +343,9 @@ async def _handle_general_forum_message(
     context: ContextTypes.DEFAULT_TYPE,
     msg_or_messages: Any,
     chat: Any,
+    *,
+    mentioned_self: bool = False,
+    bot_username: Optional[str] = None,
 ) -> None:
     """
     Handle message(s) sent in the General topic of a forum supergroup.
@@ -334,16 +355,46 @@ async def _handle_general_forum_message(
     messages = msg_or_messages if isinstance(msg_or_messages, list) else [msg_or_messages]
     target_msg = next((m for m in reversed(messages) if m.caption), messages[-1])
 
+    strip_uname = bot_username if mentioned_self else None
     try:
-        prompt_text, init_status = await prepare_prompt_from_messages(messages, context)
+        prompt_text, init_status = await prepare_prompt_from_messages(
+            messages, context, strip_bot_username=strip_uname
+        )
     except Exception as e:
         logger.error("Failed to process media in General forum message: %s", e, exc_info=True)
         return
 
     if not prompt_text:
+        if mentioned_self:
+            # User tagged only @bot with no text/media: open an empty ready topic
+            now_str = datetime.now().strftime("%d/%m %H:%M")
+            empty_topic_name = apply_topic_name_prefix(f"Nova Conversa {now_str}")
+            topic = await create_forum_topic_with_retry(
+                bot=context.bot,
+                chat_id=chat.id,
+                name=empty_topic_name,
+                icon_custom_emoji_id=FORUM_TOPIC_ICONS["chat"],
+            )
+            target_thread_id = getattr(topic, "message_thread_id", None)
+            if target_thread_id is None:
+                logger.error("Failed to create ready topic for mention-only message in chat %s", chat.id)
+                return
+
+            session = session_manager.get_session(chat.id, target_thread_id)
+            session.reset_conversation()
+            session_manager.save_session(session)
+
+            await safe_send(
+                context.bot,
+                chat.id,
+                "✨ **Nova conversa iniciada!**\nEnvie sua mensagem, áudio ou prompt diretamente aqui neste tópico.",
+                thread_id=target_thread_id,
+            )
+            await unpin_topic_messages_quietly(context.bot, chat.id, target_thread_id)
         return
 
-    topic_name = generate_topic_name(prompt_text)
+    raw_topic_name = generate_topic_name(prompt_text)
+    topic_name = apply_topic_name_prefix(raw_topic_name)
     icon_id = get_topic_icon_id(prompt_text)
     topic = await create_forum_topic_with_retry(
         bot=context.bot,
@@ -473,7 +524,7 @@ async def _handle_general_forum_message(
                     await safe_send(context.bot, chat.id, chunk, thread_id=target_thread_id)
 
                 # If topic was initially created with generic voice placeholder, refine with detected icon & topic
-                if topic_name.startswith("Áudio") and response_text:
+                if raw_topic_name.startswith("Áudio") and response_text:
                     try:
                         _, refined_icon_id = detect_topic_icon_from_prompt(response_text)
                         cand_lines = [l.strip() for l in clean_prompt_for_display(response_text).splitlines() if l.strip() and not l.strip().startswith(("#", "-", "*", ">"))]
@@ -484,6 +535,7 @@ async def _handle_general_forum_message(
                             refined_title = first_cand
                             if len(refined_title) > 120:
                                 refined_title = refined_title[:117] + "..."
+                            refined_title = apply_topic_name_prefix(refined_title)
                             await edit_forum_topic_with_retry(
                                 bot=context.bot,
                                 chat_id=chat.id,
@@ -514,7 +566,7 @@ async def execute_terminal_command(update: Update, context: ContextTypes.DEFAULT
     if is_general:
         # Create topic for terminal command, never post to General
         cmd_preview = command if len(command) <= 50 else command[:47] + "..."
-        topic_name = f"$ {cmd_preview}"
+        topic_name = apply_topic_name_prefix(f"$ {cmd_preview}")
         topic = await create_forum_topic_with_retry(
             bot=context.bot,
             chat_id=chat.id,
@@ -526,7 +578,7 @@ async def execute_terminal_command(update: Update, context: ContextTypes.DEFAULT
             logger.error("Failed to create topic for terminal command in General: %s", chat.id)
             return
 
-        session = session_manager.get_session(chat.id, target_thread_id)
+        session = session_manager.claim_topic(chat.id, target_thread_id)
         current_terminal_runner = session.terminal_runner
         session.is_busy = True
         session.cancel_requested = False
@@ -642,9 +694,21 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     target_msg = next((m for m in reversed(messages) if m.caption), messages[-1])
 
+    # Shared supergroup multi-bot routing (evaluated after album batching so caption mentions are seen)
+    routing = evaluate_group_routing(update, context, messages=messages, is_command=False)
+    if not routing.should_handle:
+        return
+
     # Check if sent in the General topic of a forum group
     if is_forum_general_chat(chat, target_msg):
-        await _handle_general_forum_message(update, context, messages, chat)
+        await _handle_general_forum_message(
+            update,
+            context,
+            messages,
+            chat,
+            mentioned_self=routing.mentioned_self,
+            bot_username=routing.bot_username,
+        )
         return
 
     is_private = (chat.type == "private")
@@ -663,6 +727,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             return
 
         cmd_text = target_msg.text.strip() if target_msg.text else ""
+        if cmd_text and routing.mentioned_self and routing.bot_username:
+            cmd_text = strip_bot_mention(cmd_text, routing.bot_username)
         if not cmd_text:
             return
 
@@ -707,7 +773,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             try:
                 # Extract prompt text and handle media downloads
                 try:
-                    prompt_text, init_status = await prepare_prompt_from_messages(messages, context)
+                    strip_uname = routing.bot_username if routing.mentioned_self else None
+                    prompt_text, init_status = await prepare_prompt_from_messages(
+                        messages, context, strip_bot_username=strip_uname
+                    )
                 except Exception as e:
                     logger.error("Failed to process message media: %s", e, exc_info=True)
                     await safe_reply(target_msg, f"❌ Failed to process attached file: {e}")

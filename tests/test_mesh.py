@@ -649,12 +649,14 @@ def test_mesh_concurrency_semaphore_and_queued_cancellation(tmp_path: Path):
 
 def test_mesh_dedicated_forum_topic_continuity_overflow_and_deleted_recovery(tmp_path: Path, monkeypatch):
     from src import mesh_server as ms_mod
+    from src.handlers import forum_helper as fh_mod
     from src.handlers.forum_helper import FORUM_TOPIC_ICONS
     from src.session_manager import SessionManager
 
     async def _scenario():
         forum_id = -100999888777
         monkeypatch.setattr(ms_mod, "FORUM_GROUP_ID", forum_id)
+        monkeypatch.setattr(fh_mod, "TOPIC_NAME_PREFIX", "")
 
         sm = SessionManager(db_path=tmp_path / "sessions.db")
 
@@ -728,7 +730,7 @@ def test_mesh_dedicated_forum_topic_continuity_overflow_and_deleted_recovery(tmp
 
                 assert len(created_topics) == 1
                 assert created_topics[0]["tid"] == 500
-                assert created_topics[0]["name"].startswith("[andreusd-yoga] ")
+                assert created_topics[0]["name"].startswith("[Y->F] ")
                 assert created_topics[0]["icon_custom_emoji_id"] == FORUM_TOPIC_ICONS["ai"]
 
                 # Both start message and overflow finish chunks targeted thread_id=500 (never General)

@@ -569,6 +569,9 @@ class TestForumTopics(unittest.TestCase):
         user = DummyUser(123456789, username="testuser")
         update = MagicMock(effective_chat=chat, effective_message=msg, effective_user=user)
 
+        # Ensure this bot owns topic 77
+        session_manager.claim_topic(-1001234567890, 77)
+
         bot_mock = MagicMock()
         bot_mock.create_forum_topic = AsyncMock()
         bot_mock.unpin_all_forum_topic_messages = AsyncMock()

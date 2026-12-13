@@ -80,6 +80,16 @@ try:
 except ValueError:
     FORUM_GROUP_ID = None
 
+# Multi-bot shared supergroup routing
+GROUP_DEFAULT_BOT = os.getenv("GROUP_DEFAULT_BOT", "true").lower() in ("true", "1", "yes")
+_raw_group_peer_bots = os.getenv("GROUP_PEER_BOTS", "").strip()
+GROUP_PEER_BOTS: list[str] = [
+    b.strip().lstrip("@").lower()
+    for b in _raw_group_peer_bots.split(",")
+    if b.strip().lstrip("@")
+]
+TOPIC_NAME_PREFIX = os.getenv("TOPIC_NAME_PREFIX", "").strip()
+
 # --- UziMesh (LAN Agent-to-Agent Communication) ---
 MESH_ENABLED = os.getenv("MESH_ENABLED", "false").lower() in ("true", "1", "yes")
 MESH_NODE_NAME = (os.getenv("MESH_NODE_NAME", "").strip() or socket.gethostname()).lower()

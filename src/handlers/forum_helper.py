@@ -1,16 +1,19 @@
 """Forum topics helpers, isolation logic, and title generation for UziClaw."""
 
 import asyncio
+from dataclasses import dataclass
+import functools
 import inspect
 import logging
 import re
 from datetime import datetime
 from typing import Optional, Any
 import httpx
-from telegram import Message, Chat
+from telegram import Message, Chat, MessageEntity
 from telegram.error import TimedOut, NetworkError, RetryAfter
 
-from ..config import FORUM_GROUP_ID
+from ..config import FORUM_GROUP_ID, GROUP_DEFAULT_BOT, GROUP_PEER_BOTS, TOPIC_NAME_PREFIX
+from ..session_manager import session_manager
 
 logger = logging.getLogger(__name__)
 
@@ -457,3 +460,417 @@ def format_user_prompt_preview(msg: Optional[Message], prompt_text: str, origin:
     # Truncate text if very long for initial header
     preview = cleaned if len(cleaned) <= 1000 else cleaned[:997] + "..."
     return f"{user_label}\n{preview}"
+
+
+# ---------------------------------------------------------------------------
+# Multi-bot shared supergroup routing & topic naming prefix
+# ---------------------------------------------------------------------------
+
+@dataclass
+class GroupRoutingDecision:
+    """Routing decision for an incoming update in a Telegram chat/group."""
+
+    should_handle: bool
+    mentioned_self: bool = False
+    mentioned_other_bot: bool = False
+    is_general: bool = False
+    bot_username: Optional[str] = None
+
+
+def apply_topic_name_prefix(title: str, prefix: Optional[str] = None) -> str:
+    """
+    Prepend the configured TOPIC_NAME_PREFIX (e.g. '[F]', '[D]', '[Y]') to a forum topic title.
+    Avoids double-prefixing and enforces Telegram's 128-character topic title limit.
+    """
+    raw_prefix = TOPIC_NAME_PREFIX if prefix is None else prefix
+    clean_prefix = raw_prefix.strip() if isinstance(raw_prefix, str) else ""
+    clean_title = (title or "").strip()
+
+    if not clean_prefix:
+        return clean_title[:128]
+    if not clean_title:
+        return clean_prefix[:128]
+    if clean_title == clean_prefix or clean_title.startswith(f"{clean_prefix} "):
+        return clean_title[:128]
+
+    combined = f"{clean_prefix} {clean_title}"
+    if len(combined) > 128:
+        combined = combined[:125] + "..."
+    return combined[:128]
+
+
+def abbreviate_node_name(node_name: Optional[str], topic_prefix: Optional[str] = None) -> str:
+    """
+    Produce a concise node label (e.g. 'F', 'D', 'Y') for compact UziMesh topic headers like '[D->F]'.
+
+    If topic_prefix is provided (e.g. '[F]'), strips surrounding brackets/whitespace and uses it directly.
+    Otherwise extracts the first letter of the last '-'/'_'/space-separated token of node_name
+    (e.g. 'andreusd-desktop' -> 'D', 'andreusd-fedora' -> 'F', 'yoga' -> 'Y').
+    """
+    if isinstance(topic_prefix, str):
+        clean_pref = topic_prefix.strip().strip("[]()<> ").strip()
+        if clean_pref:
+            return clean_pref
+
+    raw = (node_name or "").strip()
+    if not raw:
+        return "?"
+    tokens = [t for t in re.split(r"[-_\s]+", raw) if t]
+    chosen = tokens[-1] if tokens else raw
+    for ch in chosen:
+        if ch.isalnum():
+            return ch.upper()
+    return chosen[0].upper()
+
+
+def _get_bot_identity(bot: Any) -> tuple[Optional[int], Optional[str]]:
+    """Safely extract (bot_id, lowercase_bot_username) without tripping over MagicMock attributes."""
+    if bot is None:
+        return None, None
+    raw_id = getattr(bot, "id", None)
+    bot_id = raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else None
+    raw_uname = getattr(bot, "username", None)
+    bot_username = (
+        raw_uname.strip().lstrip("@").lower()
+        if isinstance(raw_uname, str) and raw_uname.strip().lstrip("@")
+        else None
+    )
+    return bot_id, bot_username
+
+
+def _slice_utf16(text: str, offset: int, length: int) -> str:
+    """Slice text using Telegram Bot API UTF-16 code unit offsets."""
+    try:
+        raw = text.encode("utf-16-le")
+        return raw[offset * 2 : (offset + length) * 2].decode("utf-16-le", errors="ignore")
+    except Exception:
+        return text[offset : offset + length]
+
+
+def extract_mentioned_usernames(messages: list[Any]) -> list[str]:
+    """
+    Extract lowercase @mentioned usernames (without '@') from message texts and captions.
+    Uses Telegram MessageEntity.MENTION when entities are provided as a list/tuple,
+    falling back to regex parsing when entities are unavailable.
+    """
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_uname: str) -> None:
+        u = raw_uname.strip().lstrip("@").lower()
+        if u and u not in seen:
+            seen.add(u)
+            found.append(u)
+
+    for m in messages:
+        if m is None:
+            continue
+        for text_attr, ent_attr in (("text", "entities"), ("caption", "caption_entities")):
+            text = getattr(m, text_attr, None)
+            if not isinstance(text, str) or not text:
+                continue
+            entities = getattr(m, ent_attr, None)
+            if isinstance(entities, (list, tuple)):
+                for ent in entities:
+                    etype = getattr(ent, "type", None)
+                    if etype in ("mention", MessageEntity.MENTION):
+                        off = getattr(ent, "offset", None)
+                        ln = getattr(ent, "length", None)
+                        if (
+                            isinstance(off, int)
+                            and not isinstance(off, bool)
+                            and isinstance(ln, int)
+                            and not isinstance(ln, bool)
+                            and off >= 0
+                            and ln > 1
+                        ):
+                            _add(_slice_utf16(text, off, ln))
+            else:
+                for match in re.findall(r"(?<![\w.])@([A-Za-z0-9_]{3,})", text):
+                    _add(match)
+
+    return found
+
+
+def extract_command_target_bot(msg: Any) -> Optional[str]:
+    """Extract target bot username from '/command@bot_username', or None if unqualified."""
+    if msg is None:
+        return None
+    text = getattr(msg, "text", None)
+    if not isinstance(text, str):
+        return None
+    stripped = text.strip()
+    if not stripped.startswith("/"):
+        return None
+    first_token = stripped.split()[0]
+    if "@" not in first_token:
+        return None
+    target = first_token.split("@", 1)[1].strip().lower()
+    if target and re.fullmatch(r"[a-z0-9_]+", target):
+        return target
+    return None
+
+
+def is_bot_username(username: str, peer_bots: Optional[list[str]] = None) -> bool:
+    """
+    Determine whether a Telegram username refers to a bot.
+    Telegram requires every bot username to end with 'bot'; also honors explicit GROUP_PEER_BOTS.
+    """
+    clean = (username or "").strip().lstrip("@").lower()
+    if not clean:
+        return False
+    peers = GROUP_PEER_BOTS if peer_bots is None else peer_bots
+    if clean in peers:
+        return True
+    return clean.endswith("bot")
+
+
+def strip_bot_mention(text: str, bot_username: Optional[str]) -> str:
+    """Remove @bot_username mentions from prompt text/caption cleanly while preserving line breaks."""
+    if not text:
+        return ""
+    if not bot_username or not isinstance(bot_username, str):
+        return text.strip()
+    uname = bot_username.strip().lstrip("@")
+    if not uname:
+        return text.strip()
+
+    pattern = re.compile(rf"(?<![\w.])@{re.escape(uname)}(?!\w)", re.IGNORECASE)
+    if not pattern.search(text):
+        return text.strip()
+
+    cleaned = re.sub(
+        rf"^\s*@{re.escape(uname)}(?!\w)\s*[,:\-–—]?\s*",
+        "",
+        text,
+        count=1,
+        flags=re.IGNORECASE,
+    )
+    cleaned = pattern.sub("", cleaned)
+    lines = [re.sub(r"[ \t]{2,}", " ", ln).strip() for ln in cleaned.splitlines()]
+    return "\n".join(lines).strip()
+
+
+def evaluate_group_routing(
+    update: Any,
+    context: Any,
+    messages: Optional[list[Any]] = None,
+    *,
+    is_command: bool = False,
+    session_mgr: Any = None,
+) -> GroupRoutingDecision:
+    """
+    Evaluate whether this bot instance should process an incoming Telegram update in a shared group.
+
+    Rules:
+    - Private DM: always handle.
+    - Command explicitly addressed to another bot (/cmd@other_bot): always ignore.
+    - Forum General topic (or non-forum group):
+      * Mentioned self (or /cmd@self) -> handle.
+      * Mentioned another bot -> ignore.
+      * No bot mentioned -> handle iff GROUP_DEFAULT_BOT is True.
+    - Forum Specific topic (thread_id > 1):
+      * Strict 1-topic = 1-bot ownership via local SQLite (topic_ownership / sessions).
+      * Fallback via reply_to_message.forum_topic_created.from_user for DB recovery or
+        human-created manual topics.
+    """
+    chat = getattr(update, "effective_chat", None)
+    msg = getattr(update, "effective_message", None)
+    bot = getattr(context, "bot", None) if context is not None else None
+    bot_id, bot_username = _get_bot_identity(bot)
+
+    if not chat:
+        return GroupRoutingDecision(should_handle=True, bot_username=bot_username)
+
+    chat_type = str(getattr(chat, "type", "") or "").lower()
+    if chat_type == "private":
+        return GroupRoutingDecision(should_handle=True, is_general=False, bot_username=bot_username)
+
+    sm = session_mgr if session_mgr is not None else session_manager
+    msgs = list(messages) if messages else ([msg] if msg is not None else [])
+    target_msg = next(
+        (m for m in reversed(msgs) if isinstance(getattr(m, "caption", None), str) and m.caption),
+        msgs[-1] if msgs else msg,
+    )
+
+    is_forum = getattr(chat, "is_forum", False) is True
+    is_general = is_forum_general_chat(chat, target_msg)
+    raw_tid = getattr(target_msg, "message_thread_id", None) if target_msg is not None else None
+    thread_id = raw_tid if isinstance(raw_tid, int) and not isinstance(raw_tid, bool) else None
+    is_specific_topic = is_forum and not is_general and thread_id is not None and thread_id > 1
+
+    cmd_target = extract_command_target_bot(target_msg) if is_command else None
+    mentions = extract_mentioned_usernames(msgs)
+    mentioned_self = bool(bot_username and (bot_username in mentions or cmd_target == bot_username))
+
+    mentioned_other_bot = False
+    if cmd_target and bot_username and cmd_target != bot_username:
+        mentioned_other_bot = True
+    else:
+        for u in mentions:
+            if bot_username and u == bot_username:
+                continue
+            if is_bot_username(u):
+                mentioned_other_bot = True
+                break
+
+    # 1. Explicit /cmd@other_bot is never handled by this bot
+    if cmd_target and bot_username and cmd_target != bot_username:
+        return GroupRoutingDecision(
+            should_handle=False,
+            mentioned_self=False,
+            mentioned_other_bot=True,
+            is_general=is_general,
+            bot_username=bot_username,
+        )
+
+    # 2. General topic or non-forum group
+    if not is_specific_topic:
+        if mentioned_self:
+            return GroupRoutingDecision(
+                should_handle=True,
+                mentioned_self=True,
+                mentioned_other_bot=mentioned_other_bot,
+                is_general=is_general,
+                bot_username=bot_username,
+            )
+        if mentioned_other_bot:
+            return GroupRoutingDecision(
+                should_handle=False,
+                mentioned_self=False,
+                mentioned_other_bot=True,
+                is_general=is_general,
+                bot_username=bot_username,
+            )
+        return GroupRoutingDecision(
+            should_handle=bool(GROUP_DEFAULT_BOT),
+            mentioned_self=False,
+            mentioned_other_bot=False,
+            is_general=is_general,
+            bot_username=bot_username,
+        )
+
+    # 3. Specific Forum Topic (thread_id > 1): strict 1-topic = 1-bot ownership
+    owner = sm.get_topic_owner(chat.id, thread_id)
+    if owner == "self":
+        return GroupRoutingDecision(
+            should_handle=True,
+            mentioned_self=mentioned_self,
+            mentioned_other_bot=mentioned_other_bot,
+            is_general=False,
+            bot_username=bot_username,
+        )
+    if owner == "other":
+        return GroupRoutingDecision(
+            should_handle=False,
+            mentioned_self=mentioned_self,
+            mentioned_other_bot=mentioned_other_bot,
+            is_general=False,
+            bot_username=bot_username,
+        )
+
+    # Unknown topic in local DB -> inspect reply_to_message metadata
+    reply = getattr(target_msg, "reply_to_message", None)
+    reply_from = getattr(reply, "from_user", None) if reply is not None else None
+    reply_from_id = getattr(reply_from, "id", None)
+    has_valid_reply_from_id = isinstance(reply_from_id, int) and not isinstance(reply_from_id, bool)
+    reply_from_is_bot = getattr(reply_from, "is_bot", None)
+    has_valid_reply_is_bot = isinstance(reply_from_is_bot, bool)
+    has_topic_created = (
+        reply is not None
+        and getattr(reply, "forum_topic_created", None) is not None
+        and has_valid_reply_from_id
+        and has_valid_reply_is_bot
+    )
+
+    if has_topic_created:
+        if bot_id is not None and reply_from_id == bot_id:
+            sm.mark_topic_owner(chat.id, thread_id, "self")
+            return GroupRoutingDecision(
+                should_handle=True,
+                mentioned_self=mentioned_self,
+                mentioned_other_bot=mentioned_other_bot,
+                is_general=False,
+                bot_username=bot_username,
+            )
+        if reply_from_is_bot is True:
+            sm.mark_topic_owner(chat.id, thread_id, "other")
+            return GroupRoutingDecision(
+                should_handle=False,
+                mentioned_self=mentioned_self,
+                mentioned_other_bot=True,
+                is_general=False,
+                bot_username=bot_username,
+            )
+        # Human manually created the topic via Telegram UI
+        if mentioned_self:
+            sm.mark_topic_owner(chat.id, thread_id, "self")
+            return GroupRoutingDecision(
+                should_handle=True,
+                mentioned_self=True,
+                mentioned_other_bot=mentioned_other_bot,
+                is_general=False,
+                bot_username=bot_username,
+            )
+        if mentioned_other_bot:
+            sm.mark_topic_owner(chat.id, thread_id, "other")
+            return GroupRoutingDecision(
+                should_handle=False,
+                mentioned_self=False,
+                mentioned_other_bot=True,
+                is_general=False,
+                bot_username=bot_username,
+            )
+        if GROUP_DEFAULT_BOT:
+            sm.mark_topic_owner(chat.id, thread_id, "self")
+            return GroupRoutingDecision(
+                should_handle=True,
+                mentioned_self=False,
+                mentioned_other_bot=False,
+                is_general=False,
+                bot_username=bot_username,
+            )
+        sm.mark_topic_owner(chat.id, thread_id, "other")
+        return GroupRoutingDecision(
+            should_handle=False,
+            mentioned_self=False,
+            mentioned_other_bot=False,
+            is_general=False,
+            bot_username=bot_username,
+        )
+
+    # Not a forum_topic_created service message (e.g. user replied directly to a message inside a topic)
+    if has_valid_reply_from_id and bot_id is not None and reply_from_id == bot_id:
+        sm.mark_topic_owner(chat.id, thread_id, "self")
+        return GroupRoutingDecision(
+            should_handle=True,
+            mentioned_self=mentioned_self,
+            mentioned_other_bot=mentioned_other_bot,
+            is_general=False,
+            bot_username=bot_username,
+        )
+
+    return GroupRoutingDecision(
+        should_handle=False,
+        mentioned_self=mentioned_self,
+        mentioned_other_bot=mentioned_other_bot,
+        is_general=False,
+        bot_username=bot_username,
+    )
+
+
+def group_routed(func):
+    """Decorator to apply multi-bot shared supergroup routing to Telegram command handlers."""
+    @functools.wraps(func)
+    async def wrapper(update: Any, context: Any, *args, **kwargs):
+        decision = evaluate_group_routing(update, context, is_command=True)
+        if not decision.should_handle:
+            logger.debug(
+                "Dropped command %s due to shared group routing (chat=%s)",
+                getattr(func, "__name__", "unknown"),
+                getattr(getattr(update, "effective_chat", None), "id", None),
+            )
+            return
+        return await func(update, context, *args, **kwargs)
+
+    return wrapper
