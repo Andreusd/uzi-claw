@@ -16,7 +16,7 @@ from telegram.ext import (
     filters,
 )
 
-from .config import TELEGRAM_TOKEN, AGY_BIN_PATH, INJECT_TELEGRAM_CONTEXT, MEDIA_DIR
+from .config import TELEGRAM_TOKEN, AGY_BIN_PATH, INJECT_TELEGRAM_CONTEXT, MEDIA_DIR, FORUM_GROUP_ID
 from .auth import restricted, load_authorized_users
 from .session_manager import session_manager, SessionState
 from .formatters import (
@@ -118,14 +118,22 @@ async def post_init(app: Application) -> None:
         # Clear default/global commands so unauthorized users see no command menu
         await app.bot.delete_my_commands()
 
+        target_chats: set[int] = set()
         users = load_authorized_users()
         for u in users:
             try:
-                chat_id = int(u)
-                await app.bot.set_my_commands(BOT_COMMANDS, scope=BotCommandScopeChat(chat_id=chat_id))
-                logger.info("Registered scoped commands for authorized chat_id=%s", chat_id)
+                target_chats.add(int(u))
             except ValueError:
                 pass
+        if FORUM_GROUP_ID:
+            target_chats.add(FORUM_GROUP_ID)
+
+        for chat_id in target_chats:
+            try:
+                await app.bot.set_my_commands(BOT_COMMANDS, scope=BotCommandScopeChat(chat_id=chat_id))
+                logger.info("Registered scoped commands for authorized chat_id=%s", chat_id)
+            except Exception as e:
+                logger.debug("Failed to register scoped commands for chat_id=%s: %s", chat_id, e)
     except Exception as e:
         logger.warning("Failed to register scoped bot commands: %s", e)
 

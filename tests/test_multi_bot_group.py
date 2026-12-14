@@ -505,6 +505,27 @@ class TestMultiBotEndToEndHandlers(unittest.TestCase):
         refined = bot.edit_forum_topic.call_args[1]["name"]
         self.assertTrue(refined.startswith("[F] Resumo da reunião"))
 
+    def test_post_init_registers_commands_for_forum_group_id(self):
+        from src import bot as bot_mod
+
+        fake_app = MagicMock()
+        fake_app.bot = MagicMock()
+        fake_app.bot.delete_my_commands = AsyncMock()
+        fake_app.bot.set_my_commands = AsyncMock()
+
+        with patch.object(bot_mod, "FORUM_GROUP_ID", -1004330361961), \
+             patch.object(bot_mod, "load_authorized_users", return_value={"555"}), \
+             patch.object(bot_mod.scheduler_service, "start"), \
+             patch.object(bot_mod.mesh_service, "start", new_callable=AsyncMock), \
+             patch.object(bot_mod, "cleanup_old_media"):
+            asyncio.run(bot_mod.post_init(fake_app))
+
+        registered_chats = {
+            call.kwargs["scope"].chat_id
+            for call in fake_app.bot.set_my_commands.call_args_list
+        }
+        self.assertEqual(registered_chats, {555, -1004330361961})
+
 
 if __name__ == "__main__":
     unittest.main()
