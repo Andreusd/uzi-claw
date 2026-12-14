@@ -26,7 +26,6 @@ from .forum_helper import (
     is_forum_general_chat,
     FORUM_TOPIC_ICONS,
     create_forum_topic_with_retry,
-    unpin_topic_messages_quietly,
     generate_topic_name,
     apply_topic_name_prefix,
     get_topic_icon_id,
@@ -255,7 +254,6 @@ async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "Envie sua mensagem ou prompt diretamente aqui neste tópico."
         )
         await safe_send(context.bot, chat.id, welcome_text, thread_id=target_thread_id)
-        await unpin_topic_messages_quietly(context.bot, chat.id, target_thread_id)
         return
 
     # 2. In Private DM:
@@ -714,7 +712,6 @@ async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             for h_msg in history_messages:
                 await safe_send(context.bot, FORUM_GROUP_ID, h_msg, thread_id=target_topic_id)
             await safe_send(context.bot, FORUM_GROUP_ID, confirm_text, thread_id=target_topic_id)
-            await unpin_topic_messages_quietly(context.bot, FORUM_GROUP_ID, target_topic_id)
 
             if created_new_topic:
                 await safe_reply(msg, f"🔄 Conversa do PC conectada no novo tópico **{topic_name}**!\nEnvie suas mensagens por lá.")
@@ -734,8 +731,6 @@ async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await safe_reply(msg, confirm_text)
         for h_msg in history_messages:
             await safe_reply(msg, h_msg)
-        if target_topic_id:
-            await unpin_topic_messages_quietly(context.bot, chat.id, target_topic_id)
 
 
 class SuffixCommandHandler(CommandHandler):

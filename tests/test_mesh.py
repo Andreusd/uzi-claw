@@ -690,7 +690,6 @@ def test_mesh_dedicated_forum_topic_continuity_overflow_and_deleted_recovery(tmp
 
         fake_bot = MagicMock()
         fake_bot.create_forum_topic = AsyncMock(side_effect=_fake_create_topic)
-        fake_bot.unpin_all_forum_topic_messages = AsyncMock()
         fake_bot.send_message = AsyncMock(side_effect=_fake_send_message)
 
         long_response = "Detailed answer: " + ("X" * 4300) + " TAIL_MARKER"

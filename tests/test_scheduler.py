@@ -357,8 +357,7 @@ class TestBotScheduleHandlers(unittest.IsolatedAsyncioTestCase):
 
         with patch("src.config.FORUM_GROUP_ID", chat_id), \
              patch("src.scheduler.FORUM_GROUP_ID", chat_id), \
-             patch("src.handlers.forum_helper.create_forum_topic_with_retry", AsyncMock(return_value=mock_topic)) as mock_create_topic, \
-             patch("src.handlers.forum_helper.unpin_topic_messages_quietly", AsyncMock()):
+             patch("src.handlers.forum_helper.create_forum_topic_with_retry", AsyncMock(return_value=mock_topic)) as mock_create_topic:
             await service.execute_job(job)
 
             mock_create_topic.assert_called_once()

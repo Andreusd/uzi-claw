@@ -82,7 +82,6 @@ class TestMediaGroups(unittest.TestCase):
         status_msg_mock = MagicMock()
         status_msg_mock.edit_text = AsyncMock()
         bot_mock.send_message = AsyncMock(return_value=status_msg_mock)
-        bot_mock.unpin_all_forum_topic_messages = AsyncMock()
 
         ctx = MagicMock(bot=bot_mock)
 

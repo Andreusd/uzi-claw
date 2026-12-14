@@ -136,19 +136,19 @@ class _MeshDiscoveryProtocol(asyncio.DatagramProtocol):
 # ---------------------------------------------------------------------------
 
 def _split_plain_for_html(text: str, max_escaped_len: int) -> list[str]:
-    """Split plain text into chunks whose html.escape() output stays within max_escaped_len."""
+    """Split plain text into chunks whose html.escape(quote=False) output stays within max_escaped_len."""
     clean = (text or "").strip()
     if not clean:
         return [""]
 
     limit = max(64, max_escaped_len)
-    if len(html.escape(clean)) <= limit:
+    if len(html.escape(clean, quote=False)) <= limit:
         return [clean]
 
     chunks: list[str] = []
     remaining = clean
     while remaining:
-        if len(html.escape(remaining)) <= limit:
+        if len(html.escape(remaining, quote=False)) <= limit:
             chunks.append(remaining)
             break
 
@@ -156,7 +156,7 @@ def _split_plain_for_html(text: str, max_escaped_len: int) -> list[str]:
         lo, hi = 1, min(len(remaining), limit)
         while lo < hi:
             mid = (lo + hi + 1) // 2
-            if len(html.escape(remaining[:mid])) <= limit:
+            if len(html.escape(remaining[:mid], quote=False)) <= limit:
                 lo = mid
             else:
                 hi = mid - 1
@@ -196,7 +196,7 @@ def _format_mesh_notification_chunks(
     current = header_html
 
     def _wrap(raw_chunk: str, tag: Optional[str]) -> str:
-        escaped = html.escape(raw_chunk)
+        escaped = html.escape(raw_chunk, quote=False)
         return f"<{tag}>{escaped}</{tag}>" if tag else escaped
 
     for prefix_html, raw_text, wrap_tag in sections:
@@ -925,7 +925,6 @@ class MeshService:
         from .handlers.forum_helper import (
             FORUM_TOPIC_ICONS,
             create_forum_topic_with_retry,
-            unpin_topic_messages_quietly,
         )
 
         topic_name = self._build_mesh_topic_name(job)
@@ -942,7 +941,6 @@ class MeshService:
                     self._session_manager.claim_topic(chat_id, thread_id)
                 except Exception as e:
                     logger.debug("Failed to claim mesh topic %s:%s: %s", chat_id, thread_id, e)
-            await unpin_topic_messages_quietly(self._bot, chat_id, thread_id)
             if job.conversation_id:
                 self._remember_conv_topic(chat_id, job.conversation_id, thread_id)
             return thread_id
@@ -1019,11 +1017,11 @@ class MeshService:
             [InlineKeyboardButton(f"⏹️ Cancelar job {job.job_id}", callback_data=f"mesh_cancel_job:{job.job_id}")]
         ])
         header = (
-            f"🔗 <b>[UziMesh]</b> <code>{html.escape(job.from_node)}</code> → "
-            f"<code>{html.escape(self.node_name)}</code> "
+            f"🔗 <b>[UziMesh]</b> <code>{html.escape(job.from_node, quote=False)}</code> → "
+            f"<code>{html.escape(self.node_name, quote=False)}</code> "
             f"<i>(hop {job.hop}/{job.max_hops})</i>"
         )
-        footer = f"⏳ Executando job <code>{html.escape(job.job_id)}</code>..."
+        footer = f"⏳ Executando job <code>{html.escape(job.job_id, quote=False)}</code>..."
         chunks = _format_mesh_notification_chunks(
             header_html=header,
             sections=[("📝 ", job.prompt, "i")],
@@ -1057,8 +1055,8 @@ class MeshService:
 
         if job.status == "done":
             header = (
-                f"✅ <b>[UziMesh]</b> <code>{html.escape(job.from_node)}</code> → "
-                f"<code>{html.escape(self.node_name)}</code> "
+                f"✅ <b>[UziMesh]</b> <code>{html.escape(job.from_node, quote=False)}</code> → "
+                f"<code>{html.escape(self.node_name, quote=False)}</code> "
                 f"<i>(hop {job.hop}/{job.max_hops} • {duration:.1f}s)</i>"
             )
             sections = [
@@ -1067,15 +1065,15 @@ class MeshService:
             ]
         elif job.status == "cancelled":
             header = (
-                f"⏹️ <b>[UziMesh]</b> <code>{html.escape(job.from_node)}</code> → "
-                f"<code>{html.escape(self.node_name)}</code> "
-                f"<i>(job {html.escape(job.job_id)} cancelado após {duration:.1f}s)</i>"
+                f"⏹️ <b>[UziMesh]</b> <code>{html.escape(job.from_node, quote=False)}</code> → "
+                f"<code>{html.escape(self.node_name, quote=False)}</code> "
+                f"<i>(job {html.escape(job.job_id, quote=False)} cancelado após {duration:.1f}s)</i>"
             )
             sections = [("📝 ", job.prompt, "i")]
         else:
             header = (
-                f"❌ <b>[UziMesh]</b> <code>{html.escape(job.from_node)}</code> → "
-                f"<code>{html.escape(self.node_name)}</code> "
+                f"❌ <b>[UziMesh]</b> <code>{html.escape(job.from_node, quote=False)}</code> → "
+                f"<code>{html.escape(self.node_name, quote=False)}</code> "
                 f"<i>(erro após {duration:.1f}s)</i>"
             )
             sections = [

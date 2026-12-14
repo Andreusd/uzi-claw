@@ -33,7 +33,6 @@ def _make_bot(bot_id: int, username: str) -> MagicMock:
     bot.create_forum_topic = AsyncMock()
     bot.edit_forum_topic = AsyncMock()
     bot.send_message = AsyncMock()
-    bot.unpin_all_forum_topic_messages = AsyncMock()
     return bot
 
 

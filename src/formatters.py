@@ -49,6 +49,7 @@ _RE_LINK = re.compile(r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)")
 _RE_ITALIC_STAR = re.compile(r"(?<!\*)\*([^\*\s\n](?:[^\*\n]*?[^\*\s\n])?)\*(?!\*)")
 _RE_ITALIC_UNDER = re.compile(r"(?<![a-zA-Z0-9_])_([^_\s\n](?:[^_\n]*?[^_\s\n])?)_(?![a-zA-Z0-9_])")
 _RE_THOUGHT_CLEAN = re.compile(r"[*_`#]")
+_RE_UNESCAPED_AMP = re.compile(r"&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)")
 
 
 def sanitize_and_balance_html(html_text: str) -> str:
@@ -103,7 +104,7 @@ def markdown_to_telegram_html(text: str) -> str:
     def save_code_block(m):
         lang = (m.group(1) or "").strip()
         code = m.group(2)
-        escaped_code = html.escape(code)
+        escaped_code = html.escape(code, quote=False)
         if lang:
             replacement = f'<pre><code class="language-{lang}">{escaped_code}</code></pre>'
         else:
@@ -117,7 +118,7 @@ def markdown_to_telegram_html(text: str) -> str:
     inline_codes = []
     def save_inline_code(m):
         code = m.group(1)
-        escaped_code = html.escape(code)
+        escaped_code = html.escape(code, quote=False)
         inline_codes.append(f"<code>{escaped_code}</code>")
         return f"\x00IC{len(inline_codes)-1}\x00"
 
@@ -134,8 +135,9 @@ def markdown_to_telegram_html(text: str) -> str:
     # Clean legacy backslash escapes from strings like \* or \_
     text = text.replace(r"\*", "*").replace(r"\_", "_").replace(r"\[", "[").replace(r"\]", "]").replace(r"\`", "`")
 
-    # 4. Escape remaining raw characters (&, <, >)
-    text = html.escape(text)
+    # 4. Escape remaining raw characters (&, <, >) without double-escaping existing HTML entities
+    text = _RE_UNESCAPED_AMP.sub("&amp;", text)
+    text = text.replace("<", "&lt;").replace(">", "&gt;")
 
     # 5. Restore valid tags
     for i, tag in enumerate(valid_tags):

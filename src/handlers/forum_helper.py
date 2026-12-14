@@ -413,18 +413,6 @@ async def edit_forum_topic_with_retry(
     return False
 
 
-async def unpin_topic_messages_quietly(bot: Any, chat_id: int | str, message_thread_id: int) -> None:
-    """Unpin all pinned messages in a forum topic quietly without raising exceptions."""
-    try:
-        unpin_fn = getattr(bot, "unpin_all_forum_topic_messages", None)
-        if unpin_fn and callable(unpin_fn):
-            res = unpin_fn(chat_id=chat_id, message_thread_id=message_thread_id)
-            if inspect.isawaitable(res):
-                await res
-    except Exception as e:
-        logger.debug("Failed to unpin forum topic messages (%s:%s): %s", chat_id, message_thread_id, e)
-
-
 def format_user_prompt_preview(msg: Optional[Message], prompt_text: str, origin: Optional[str] = None) -> str:
     """Format a clean user prompt preview to be displayed inside a forum topic."""
     cleaned = clean_prompt_for_display(prompt_text)

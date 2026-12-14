@@ -109,10 +109,10 @@ async def notify_unauthorized_access(update: Update, context: ContextTypes.DEFAU
 
     alert_text = (
         "🚨 <b>Unauthorized Access Attempt</b>\n\n"
-        f"👤 <b>Sender:</b> {html.escape(full_name)} ({html.escape(username)})\n"
+        f"👤 <b>Sender:</b> {html.escape(full_name, quote=False)} ({html.escape(username, quote=False)})\n"
         f"🆔 <b>User ID:</b> <code>{user_id}</code>\n\n"
         "💬 <b>Content:</b>\n"
-        f"<pre>{html.escape(content)}</pre>"
+        f"<pre>{html.escape(content, quote=False)}</pre>"
     )
 
     # Broadcast to all authorized numeric chat IDs

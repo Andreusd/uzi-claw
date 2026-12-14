@@ -39,7 +39,6 @@ from .forum_helper import (
     FORUM_TOPIC_ICONS,
     create_forum_topic_with_retry,
     edit_forum_topic_with_retry,
-    unpin_topic_messages_quietly,
     evaluate_group_routing,
     group_routed,
     strip_bot_mention,
@@ -390,7 +389,6 @@ async def _handle_general_forum_message(
                 "✨ **Nova conversa iniciada!**\nEnvie sua mensagem, áudio ou prompt diretamente aqui neste tópico.",
                 thread_id=target_thread_id,
             )
-            await unpin_topic_messages_quietly(context.bot, chat.id, target_thread_id)
         return
 
     raw_topic_name = generate_topic_name(prompt_text)
@@ -422,9 +420,6 @@ async def _handle_general_forum_message(
     # Post initial status message in the new topic
     interrupt_markup = get_interrupt_markup()
     status_msg = await safe_send(context.bot, chat.id, init_status, thread_id=target_thread_id, reply_markup=interrupt_markup)
-
-    # Automatically unpin any messages pinned by default in the new topic
-    await unpin_topic_messages_quietly(context.bot, chat.id, target_thread_id)
 
     # Run agent turn inside the topic
     acquired = False
@@ -585,7 +580,6 @@ async def execute_terminal_command(update: Update, context: ContextTypes.DEFAULT
         interrupt_markup = get_interrupt_markup()
         try:
             status_msg = await safe_send(context.bot, chat.id, f"💻 `$ {cmd_preview}`\n⏳ _Running..._", thread_id=target_thread_id, reply_markup=interrupt_markup)
-            await unpin_topic_messages_quietly(context.bot, chat.id, target_thread_id)
             result = await session.terminal_runner.run(command=command, cwd=session.cwd)
             if result.get("new_cwd"):
                 session.cwd = result["new_cwd"]

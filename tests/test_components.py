@@ -662,6 +662,21 @@ x < 10 && y > 20
         balanced = sanitize_and_balance_html(unbalanced)
         self.assertEqual(balanced, "<b>Hello <i>world</i></b>")
 
+        # Quotes stay literal (no &#x27; / &quot;) and pre-escaped HTML entities are not double-escaped
+        mesh_html = "<i>Responda apenas 'Desktop online' com &lt;tag&gt; &amp; \"aspas\"</i>"
+        converted_mesh = markdown_to_telegram_html(mesh_html)
+        self.assertEqual(converted_mesh, mesh_html)
+        self.assertNotIn("&#x27;", converted_mesh)
+        self.assertNotIn("&amp;lt;", converted_mesh)
+        self.assertNotIn("&amp;amp;", converted_mesh)
+
+        # Raw ampersands & angle brackets are still escaped properly
+        raw_text = "A & B < C > D 'single' \"double\""
+        self.assertEqual(
+            markdown_to_telegram_html(raw_text),
+            "A &amp; B &lt; C &gt; D 'single' \"double\"",
+        )
+
     def test_cmd_interrupt(self):
         from unittest.mock import AsyncMock, MagicMock, patch, PropertyMock
         from src.bot import cmd_interrupt

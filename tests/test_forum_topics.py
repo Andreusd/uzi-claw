@@ -511,7 +511,6 @@ class TestForumTopics(unittest.TestCase):
         bot_mock = MagicMock()
         bot_mock.create_forum_topic = AsyncMock()
         bot_mock.send_message = AsyncMock()
-        bot_mock.unpin_all_forum_topic_messages = AsyncMock()
         context = MagicMock(bot=bot_mock, args=[target_cid])
 
         with patch("src.auth.is_user_authorized", return_value=True), \
@@ -540,7 +539,6 @@ class TestForumTopics(unittest.TestCase):
         dummy_topic = DummyForumTopic(message_thread_id=999, name="💻 PC CLI: Test")
         bot_mock.create_forum_topic = AsyncMock(return_value=dummy_topic)
         bot_mock.send_message = AsyncMock()
-        bot_mock.unpin_all_forum_topic_messages = AsyncMock()
         context = MagicMock(bot=bot_mock, args=[target_cid])
 
         with patch("src.auth.is_user_authorized", return_value=True), \
@@ -574,7 +572,6 @@ class TestForumTopics(unittest.TestCase):
 
         bot_mock = MagicMock()
         bot_mock.create_forum_topic = AsyncMock()
-        bot_mock.unpin_all_forum_topic_messages = AsyncMock()
         context = MagicMock(bot=bot_mock, args=["conv-test-xyz"])
 
         with patch("src.auth.is_user_authorized", return_value=True), \
