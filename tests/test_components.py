@@ -1278,6 +1278,64 @@ x < 10 && y > 20
         out = format_device_stats()
         self.assertIn("Device & System Stats", out)
 
+    def test_antigravity_runner_disables_auto_update_only_on_windows(self):
+        """Verify AGY_CLI_DISABLE_AUTO_UPDATE=true is injected only on win32 in run() and get_usage()."""
+        import os
+        import subprocess
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from src import antigravity_runner
+
+        def make_fake_proc(stdout_bytes: bytes = b'{"event":"result","result":{"response":"ok"}}\n'):
+            proc = MagicMock()
+            proc.pid = 12345
+            proc.returncode = 0
+            lines = stdout_bytes.splitlines(keepends=True) + [b""]
+            proc.stdout = MagicMock()
+            proc.stdout.readline = AsyncMock(side_effect=lines)
+            proc.stderr = MagicMock()
+            proc.stderr.readline = AsyncMock(side_effect=[b""])
+            proc.wait = AsyncMock(return_value=0)
+            proc.communicate = AsyncMock(return_value=(stdout_bytes, b""))
+            return proc
+
+        async def run_test():
+            clean_env = {k: v for k, v in os.environ.items() if k != "AGY_CLI_DISABLE_AUTO_UPDATE"}
+
+            # 1. Windows: run() and get_usage() must set AGY_CLI_DISABLE_AUTO_UPDATE="true"
+            with patch.object(antigravity_runner.sys, "platform", "win32"), \
+                 patch.dict(os.environ, clean_env, clear=True), \
+                 patch.object(subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True), \
+                 patch.object(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200, create=True), \
+                 patch("asyncio.create_subprocess_exec", new_callable=AsyncMock) as mock_exec:
+                mock_exec.side_effect = [make_fake_proc(), make_fake_proc()]
+                runner = AntigravityRunner(bin_path="agy.exe")
+                res = await runner.run(prompt="hi")
+                self.assertEqual(res["status"], "SUCCESS")
+                run_kwargs = mock_exec.call_args_list[0].kwargs
+                self.assertEqual(run_kwargs["env"]["AGY_CLI_DISABLE_AUTO_UPDATE"], "true")
+
+                await antigravity_runner.get_usage(bin_path="agy.exe")
+                usage_kwargs = mock_exec.call_args_list[1].kwargs
+                self.assertEqual(usage_kwargs["env"]["AGY_CLI_DISABLE_AUTO_UPDATE"], "true")
+
+            # 2. Linux: run() and get_usage() must NOT override env with AGY_CLI_DISABLE_AUTO_UPDATE
+            with patch.object(antigravity_runner.sys, "platform", "linux"), \
+                 patch.dict(os.environ, clean_env, clear=True), \
+                 patch("asyncio.create_subprocess_exec", new_callable=AsyncMock) as mock_exec:
+                mock_exec.side_effect = [make_fake_proc(), make_fake_proc()]
+                runner = AntigravityRunner(bin_path="agy")
+                res = await runner.run(prompt="hi")
+                self.assertEqual(res["status"], "SUCCESS")
+                run_kwargs = mock_exec.call_args_list[0].kwargs
+                self.assertNotIn("env", run_kwargs)
+                self.assertTrue(run_kwargs.get("start_new_session"))
+
+                await antigravity_runner.get_usage(bin_path="agy")
+                usage_kwargs = mock_exec.call_args_list[1].kwargs
+                self.assertNotIn("env", usage_kwargs)
+
+        asyncio.run(run_test())
+
 
 if __name__ == "__main__":
     unittest.main()

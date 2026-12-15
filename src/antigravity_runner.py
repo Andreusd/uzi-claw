@@ -18,6 +18,19 @@ logger = logging.getLogger(__name__)
 SUBPROCESS_STREAM_LIMIT = 16 * 1024 * 1024
 
 
+def _win32_agy_env() -> dict[str, str]:
+    """Return process env for Windows agy runs with the background auto-updater disabled.
+
+    Under pythonw.exe + CREATE_NO_WINDOW on Windows, agy's internal auto-updater
+    spawns a detached update check subprocess every 15 minutes that briefly flashes
+    a visible console window. Keep this Windows-only so Linux hosts keep silent
+    auto-updates during headless turns.
+    """
+    env = os.environ.copy()
+    env.setdefault("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+    return env
+
+
 async def _kill_process_tree(proc: asyncio.subprocess.Process, in_own_group: bool, force: bool = False) -> None:
     """Terminate or kill a subprocess and (when spawned in its own group) its full child tree."""
     if proc.returncode is not None:
@@ -186,6 +199,7 @@ class AntigravityRunner:
                 extra_kwargs["creationflags"] = (
                     subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
                 )
+                extra_kwargs["env"] = _win32_agy_env()
             else:
                 extra_kwargs["start_new_session"] = True
 
@@ -346,9 +360,10 @@ async def get_usage(bin_path: str = AGY_BIN_PATH) -> tuple[Optional[dict], Optio
     """
     cmd = [bin_path, "--output-format=stream-json", "-p=/usage"]
     try:
-        extra_kwargs = {}
+        extra_kwargs: dict[str, Any] = {}
         if sys.platform == "win32":
             extra_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            extra_kwargs["env"] = _win32_agy_env()
 
         proc = await asyncio.create_subprocess_exec(
             *cmd,
