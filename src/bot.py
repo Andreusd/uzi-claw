@@ -37,6 +37,7 @@ from .scheduler import (
     parse_relative_time,
 )
 from .mesh_server import mesh_service
+from .sleep_inhibitor import sleep_inhibitor
 from .media_manager import cleanup_old_media, download_telegram_file_with_retry
 from .handlers import (
     get_session_from_update,
@@ -156,6 +157,10 @@ async def post_shutdown(app: Application) -> None:
         await mesh_service.stop()
     except Exception as e:
         logger.error("Error stopping UziMesh service in post_shutdown: %s", e)
+    try:
+        sleep_inhibitor.release_all()
+    except Exception as e:
+        logger.debug("Error releasing sleep inhibitor in post_shutdown: %s", e)
 
 
 def create_application() -> Application:

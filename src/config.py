@@ -56,6 +56,9 @@ DEFAULT_SHELL = os.getenv("DEFAULT_SHELL", "powershell" if sys.platform == "win3
 # System tray icon (StatusNotifierItem on Linux desktop, pystray on Windows)
 ENABLE_TRAY_ICON = os.getenv("ENABLE_TRAY_ICON", os.getenv("ENABLE_TRAY", "true")).lower() in ("true", "1", "yes")
 
+# Prevent OS idle sleep / Modern Standby suspension while a task is actively running
+PREVENT_SLEEP_WHILE_BUSY = os.getenv("PREVENT_SLEEP_WHILE_BUSY", "true").lower() in ("true", "1", "yes")
+
 # Media directory for incoming photos and voice notes
 MEDIA_DIR = PROJECT_ROOT / "media"
 MEDIA_DIR.mkdir(parents=True, exist_ok=True)

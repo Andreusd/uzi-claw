@@ -13,6 +13,7 @@ import subprocess
 import sys
 from .antigravity_runner import SUBPROCESS_STREAM_LIMIT, _kill_process_tree
 from .config import DEFAULT_SHELL
+from .sleep_inhibitor import sleep_inhibitor
 
 logger = logging.getLogger(__name__)
 
@@ -139,43 +140,87 @@ class TerminalRunner:
 
         logger.info("Executing shell command in %s: %s", work_dir, command)
 
-        try:
-            extra_kwargs: dict[str, Any] = {}
-            if is_win:
-                extra_kwargs["creationflags"] = (
-                    subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
-                )
-            else:
-                extra_kwargs["start_new_session"] = True
-
-            self._current_process = await asyncio.create_subprocess_exec(
-                *cmd_args,
-                cwd=work_dir,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=os.environ.copy(),
-                limit=SUBPROCESS_STREAM_LIMIT,
-                **extra_kwargs,
-            )
-            self._in_own_process_group = True
-
+        with sleep_inhibitor.hold("terminal"):
             try:
-                stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                    self._current_process.communicate(),
-                    timeout=timeout,
+                extra_kwargs: dict[str, Any] = {}
+                if is_win:
+                    extra_kwargs["creationflags"] = (
+                        subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+                    )
+                else:
+                    extra_kwargs["start_new_session"] = True
+
+                self._current_process = await asyncio.create_subprocess_exec(
+                    *cmd_args,
+                    cwd=work_dir,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=os.environ.copy(),
+                    limit=SUBPROCESS_STREAM_LIMIT,
+                    **extra_kwargs,
                 )
-            except asyncio.TimeoutError:
-                logger.warning("Shell command timed out after %s seconds: %s", timeout, command)
-                await self.cancel()
+                self._in_own_process_group = True
+
+                try:
+                    stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                        self._current_process.communicate(),
+                        timeout=timeout,
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning("Shell command timed out after %s seconds: %s", timeout, command)
+                    await self.cancel()
+                    return {
+                        "output": "",
+                        "exit_code": None,
+                        "status": "TIMEOUT",
+                        "new_cwd": None,
+                        "timeout": timeout,
+                    }
+
+                if self._is_cancelled:
+                    return {
+                        "output": "",
+                        "exit_code": None,
+                        "status": "CANCELLED",
+                        "new_cwd": None,
+                        "timeout": timeout,
+                    }
+
+                stdout_str = stdout_bytes.decode(errors="replace").strip()
+                stderr_str = stderr_bytes.decode(errors="replace").strip()
+                exit_code = self._current_process.returncode
+
+                new_cwd = None
+                if has_cd and CWD_MARKER in stdout_str:
+                    before_marker, after_marker = stdout_str.split(CWD_MARKER, 1)
+                    stdout_str = before_marker.rstrip("\r\n")
+                    lines = after_marker.strip().splitlines()
+                    if lines:
+                        cand = lines[-1].strip()
+                        if Path(cand).is_dir():
+                            new_cwd = cand
+
+                # Combine stdout and stderr
+                combined = ""
+                if stdout_str and stderr_str:
+                    combined = f"{stdout_str}\n{stderr_str}"
+                elif stdout_str:
+                    combined = stdout_str
+                elif stderr_str:
+                    combined = stderr_str
+
+                status = "SUCCESS" if exit_code == 0 else "ERROR"
+
                 return {
-                    "output": "",
-                    "exit_code": None,
-                    "status": "TIMEOUT",
-                    "new_cwd": None,
+                    "output": combined,
+                    "exit_code": exit_code,
+                    "status": status,
+                    "new_cwd": new_cwd,
                     "timeout": timeout,
                 }
 
-            if self._is_cancelled:
+            except asyncio.CancelledError:
+                await self.cancel()
                 return {
                     "output": "",
                     "exit_code": None,
@@ -183,58 +228,15 @@ class TerminalRunner:
                     "new_cwd": None,
                     "timeout": timeout,
                 }
-
-            stdout_str = stdout_bytes.decode(errors="replace").strip()
-            stderr_str = stderr_bytes.decode(errors="replace").strip()
-            exit_code = self._current_process.returncode
-
-            new_cwd = None
-            if has_cd and CWD_MARKER in stdout_str:
-                before_marker, after_marker = stdout_str.split(CWD_MARKER, 1)
-                stdout_str = before_marker.rstrip("\r\n")
-                lines = after_marker.strip().splitlines()
-                if lines:
-                    cand = lines[-1].strip()
-                    if Path(cand).is_dir():
-                        new_cwd = cand
-
-            # Combine stdout and stderr
-            combined = ""
-            if stdout_str and stderr_str:
-                combined = f"{stdout_str}\n{stderr_str}"
-            elif stdout_str:
-                combined = stdout_str
-            elif stderr_str:
-                combined = stderr_str
-
-            status = "SUCCESS" if exit_code == 0 else "ERROR"
-
-            return {
-                "output": combined,
-                "exit_code": exit_code,
-                "status": status,
-                "new_cwd": new_cwd,
-                "timeout": timeout,
-            }
-
-        except asyncio.CancelledError:
-            await self.cancel()
-            return {
-                "output": "",
-                "exit_code": None,
-                "status": "CANCELLED",
-                "new_cwd": None,
-                "timeout": timeout,
-            }
-        except Exception as e:
-            logger.exception("Error executing shell command: %s", e)
-            return {
-                "output": str(e),
-                "exit_code": -1,
-                "status": "ERROR",
-                "new_cwd": None,
-                "timeout": timeout,
-            }
-        finally:
-            self._current_process = None
-            self._in_own_process_group = False
+            except Exception as e:
+                logger.exception("Error executing shell command: %s", e)
+                return {
+                    "output": str(e),
+                    "exit_code": -1,
+                    "status": "ERROR",
+                    "new_cwd": None,
+                    "timeout": timeout,
+                }
+            finally:
+                self._current_process = None
+                self._in_own_process_group = False

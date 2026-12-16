@@ -11,6 +11,7 @@ from typing import AsyncGenerator, Callable, Awaitable, Optional, Any
 from pathlib import Path
 
 from .config import AGY_BIN_PATH
+from .sleep_inhibitor import sleep_inhibitor
 
 logger = logging.getLogger(__name__)
 
@@ -193,162 +194,163 @@ class AntigravityRunner:
         full_text_stream: list[str] = []
         stderr_lines: list[str] = []
 
-        try:
-            extra_kwargs: dict[str, Any] = {}
-            if sys.platform == "win32":
-                extra_kwargs["creationflags"] = (
-                    subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+        with sleep_inhibitor.hold("antigravity"):
+            try:
+                extra_kwargs: dict[str, Any] = {}
+                if sys.platform == "win32":
+                    extra_kwargs["creationflags"] = (
+                        subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+                    )
+                    extra_kwargs["env"] = _win32_agy_env()
+                else:
+                    extra_kwargs["start_new_session"] = True
+
+                self._current_process = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    cwd=work_dir,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    limit=SUBPROCESS_STREAM_LIMIT,
+                    **extra_kwargs,
                 )
-                extra_kwargs["env"] = _win32_agy_env()
-            else:
-                extra_kwargs["start_new_session"] = True
+                self._in_own_process_group = True
 
-            self._current_process = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=work_dir,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                limit=SUBPROCESS_STREAM_LIMIT,
-                **extra_kwargs,
-            )
-            self._in_own_process_group = True
+                # Background task to capture stderr
+                async def read_stderr():
+                    if not self._current_process or not self._current_process.stderr:
+                        return
+                    while True:
+                        line = await self._current_process.stderr.readline()
+                        if not line:
+                            break
+                        text = line.decode(errors="replace").strip()
+                        if text:
+                            stderr_lines.append(text)
+                            logger.debug("[agy stderr] %s", text)
 
-            # Background task to capture stderr
-            async def read_stderr():
-                if not self._current_process or not self._current_process.stderr:
-                    return
+                stderr_task = asyncio.create_task(read_stderr())
+
+                # Read stdout stream-json line by line
+                assert self._current_process.stdout is not None
                 while True:
-                    line = await self._current_process.stderr.readline()
-                    if not line:
+                    raw_line = await self._current_process.stdout.readline()
+                    if not raw_line:
                         break
-                    text = line.decode(errors="replace").strip()
-                    if text:
-                        stderr_lines.append(text)
-                        logger.debug("[agy stderr] %s", text)
 
-            stderr_task = asyncio.create_task(read_stderr())
+                    line_str = raw_line.decode(errors="replace").strip()
+                    if not line_str:
+                        continue
 
-            # Read stdout stream-json line by line
-            assert self._current_process.stdout is not None
-            while True:
-                raw_line = await self._current_process.stdout.readline()
-                if not raw_line:
-                    break
+                    try:
+                        payload = json.loads(line_str)
+                    except json.JSONDecodeError:
+                        logger.debug("Non-JSON stdout line: %s", line_str)
+                        continue
 
-                line_str = raw_line.decode(errors="replace").strip()
-                if not line_str:
-                    continue
+                    event_type = payload.get("event")
 
-                try:
-                    payload = json.loads(line_str)
-                except json.JSONDecodeError:
-                    logger.debug("Non-JSON stdout line: %s", line_str)
-                    continue
+                    if event_type == "init":
+                        cid = payload.get("conversation_id")
+                        if cid:
+                            captured_conversation_id = cid
+                        if event_callback:
+                            await event_callback("init", {"conversation_id": captured_conversation_id})
 
-                event_type = payload.get("event")
+                    elif event_type == "step_update":
+                        step = payload.get("step_update", {})
+                        step_type = step.get("step_type")
+                        state = step.get("state")
 
-                if event_type == "init":
-                    cid = payload.get("conversation_id")
-                    if cid:
-                        captured_conversation_id = cid
-                    if event_callback:
-                        await event_callback("init", {"conversation_id": captured_conversation_id})
+                        if step_type == "agent_response":
+                            delta = step.get("text_delta", "")
+                            if delta:
+                                full_text_stream.append(delta)
+                                if event_callback:
+                                    await event_callback("text_delta", delta)
 
-                elif event_type == "step_update":
-                    step = payload.get("step_update", {})
-                    step_type = step.get("step_type")
-                    state = step.get("state")
+                        elif step_type == "tool":
+                            tool_name = step.get("tool_name") or step.get("tool_info", {}).get("name", "tool")
+                            params = step.get("tool_info", {}).get("parameters", {})
+                            if state == "ACTIVE":
+                                if event_callback:
+                                    await event_callback("tool_start", {"name": tool_name, "parameters": params})
+                            elif state == "DONE":
+                                output = step.get("tool_info", {}).get("output", "")
+                                if event_callback:
+                                    await event_callback("tool_done", {"name": tool_name, "output": output})
 
-                    if step_type == "agent_response":
-                        delta = step.get("text_delta", "")
-                        if delta:
-                            full_text_stream.append(delta)
-                            if event_callback:
-                                await event_callback("text_delta", delta)
+                        elif step_type == "thought":
+                            thought = step.get("text_delta", "")
+                            if thought and event_callback:
+                                await event_callback("thought", thought)
 
-                    elif step_type == "tool":
-                        tool_name = step.get("tool_name") or step.get("tool_info", {}).get("name", "tool")
-                        params = step.get("tool_info", {}).get("parameters", {})
-                        if state == "ACTIVE":
-                            if event_callback:
-                                await event_callback("tool_start", {"name": tool_name, "parameters": params})
-                        elif state == "DONE":
-                            output = step.get("tool_info", {}).get("output", "")
-                            if event_callback:
-                                await event_callback("tool_done", {"name": tool_name, "output": output})
+                    elif event_type == "result":
+                        res = payload.get("result", {})
+                        cid = res.get("conversation_id")
+                        if cid:
+                            captured_conversation_id = cid
+                        resp = res.get("response", "")
+                        if resp:
+                            final_response = resp
+                        if event_callback:
+                            await event_callback("result", res)
 
-                    elif step_type == "thought":
-                        thought = step.get("text_delta", "")
-                        if thought and event_callback:
-                            await event_callback("thought", thought)
+                await self._current_process.wait()
+                await stderr_task
 
-                elif event_type == "result":
-                    res = payload.get("result", {})
-                    cid = res.get("conversation_id")
-                    if cid:
-                        captured_conversation_id = cid
-                    resp = res.get("response", "")
-                    if resp:
-                        final_response = resp
-                    if event_callback:
-                        await event_callback("result", res)
+                retcode = self._current_process.returncode
+                stderr_joined = "\n".join(stderr_lines).strip()
+                is_interrupted = (
+                    retcode in (-signal.SIGINT, -signal.SIGTERM, 130, 143)
+                    or "interrupted" in stderr_joined.lower()
+                )
 
-            await self._current_process.wait()
-            await stderr_task
+                if self._is_cancelled or is_interrupted:
+                    return {
+                        "conversation_id": captured_conversation_id,
+                        "response": "".join(full_text_stream) or "⏹️ Execução cancelada ou interrompida.",
+                        "status": "CANCELLED",
+                        "error": None,
+                    }
 
-            retcode = self._current_process.returncode
-            stderr_joined = "\n".join(stderr_lines).strip()
-            is_interrupted = (
-                retcode in (-signal.SIGINT, -signal.SIGTERM, 130, 143)
-                or "interrupted" in stderr_joined.lower()
-            )
+                if retcode != 0 and not final_response:
+                    error_msg = stderr_joined or f"Process exited with code {retcode}"
+                    return {
+                        "conversation_id": captured_conversation_id,
+                        "response": "",
+                        "status": "ERROR",
+                        "error": error_msg,
+                    }
 
-            if self._is_cancelled or is_interrupted:
+                if not final_response and full_text_stream:
+                    final_response = "".join(full_text_stream)
+
                 return {
                     "conversation_id": captured_conversation_id,
-                    "response": "".join(full_text_stream) or "⏹️ Execução cancelada ou interrompida.",
-                    "status": "CANCELLED",
+                    "response": final_response or "".join(full_text_stream),
+                    "status": "SUCCESS",
                     "error": None,
                 }
 
-            if retcode != 0 and not final_response:
-                error_msg = stderr_joined or f"Process exited with code {retcode}"
+            except asyncio.CancelledError:
+                await self.cancel()
+                return {
+                    "conversation_id": captured_conversation_id,
+                    "response": "".join(full_text_stream) or "Execution cancelled.",
+                    "status": "CANCELLED",
+                    "error": None,
+                }
+            except Exception as ex:
+                logger.exception("Error executing agy: %s", ex)
                 return {
                     "conversation_id": captured_conversation_id,
                     "response": "",
                     "status": "ERROR",
-                    "error": error_msg,
+                    "error": str(ex),
                 }
-
-            if not final_response and full_text_stream:
-                final_response = "".join(full_text_stream)
-
-            return {
-                "conversation_id": captured_conversation_id,
-                "response": final_response or "".join(full_text_stream),
-                "status": "SUCCESS",
-                "error": None,
-            }
-
-        except asyncio.CancelledError:
-            await self.cancel()
-            return {
-                "conversation_id": captured_conversation_id,
-                "response": "".join(full_text_stream) or "Execution cancelled.",
-                "status": "CANCELLED",
-                "error": None,
-            }
-        except Exception as ex:
-            logger.exception("Error executing agy: %s", ex)
-            return {
-                "conversation_id": captured_conversation_id,
-                "response": "",
-                "status": "ERROR",
-                "error": str(ex),
-            }
-        finally:
-            self._current_process = None
-            self._in_own_process_group = False
+            finally:
+                self._current_process = None
+                self._in_own_process_group = False
 
 
 async def get_usage(bin_path: str = AGY_BIN_PATH) -> tuple[Optional[dict], Optional[str]]:
