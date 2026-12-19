@@ -23,7 +23,8 @@ RETRIABLE_NETWORK_EXCEPTIONS = (
     asyncio.TimeoutError,
 )
 
-TELEGRAM_MAX_LENGTH = 3500
+TELEGRAM_MAX_LENGTH = 3800
+TELEGRAM_HTML_MAX_LENGTH = 4000
 
 VALID_TELEGRAM_TAGS = {
     "b", "strong", "i", "em", "u", "ins", "s", "strike", "del",
@@ -204,49 +205,77 @@ def markdown_to_telegram_html(text: str) -> str:
     return sanitize_and_balance_html(text)
 
 
-def split_message(text: str, max_length: int = TELEGRAM_MAX_LENGTH) -> List[str]:
+def _find_split_point(remaining: str, limit: int) -> int:
+    """Choose a clean boundary at or before `limit`."""
+    if len(remaining) <= limit:
+        return len(remaining)
+    candidate = remaining[:limit]
+
+    fence_idx = candidate.rfind("\n```")
+    if fence_idx > limit // 2:
+        return fence_idx + 1
+
+    dnl_idx = candidate.rfind("\n\n")
+    if dnl_idx > limit // 2:
+        return dnl_idx + 2
+
+    nl_idx = candidate.rfind("\n")
+    if nl_idx > limit // 3:
+        return nl_idx + 1
+
+    space_idx = candidate.rfind(" ")
+    if space_idx > limit // 3:
+        return space_idx + 1
+
+    return limit
+
+
+def split_message(
+    text: str,
+    max_length: int = TELEGRAM_MAX_LENGTH,
+    html_max_length: int = TELEGRAM_HTML_MAX_LENGTH,
+) -> List[str]:
     """
-    Split text into chunks smaller than max_length, preserving paragraph and code boundaries where possible.
+    Split text into chunks that fit within both raw `max_length` and
+    rendered Telegram HTML `html_max_length`, preserving paragraph and code boundaries.
     """
     if not text:
         return []
-    if len(text) <= max_length:
+
+    def _fits(piece: str) -> bool:
+        return len(piece) <= max_length and len(markdown_to_telegram_html(piece)) <= html_max_length
+
+    if _fits(text):
         return [text]
 
-    chunks = []
+    chunks: List[str] = []
     remaining = text
 
     while remaining:
-        if len(remaining) <= max_length:
+        if _fits(remaining):
             chunks.append(remaining)
             break
 
-        # Find best split point
-        candidate = remaining[:max_length]
+        limit = min(len(remaining), max_length)
+        split_at = _find_split_point(remaining, limit)
+        piece = remaining[:split_at].rstrip()
 
-        # Try splitting on markdown code block fence first
-        fence_idx = candidate.rfind("\n```")
-        if fence_idx > max_length // 2:
-            split_at = fence_idx + 1
-        else:
-            # Try splitting on double newline
-            dnl_idx = candidate.rfind("\n\n")
-            if dnl_idx > max_length // 2:
-                split_at = dnl_idx + 2
-            else:
-                # Try single newline
-                nl_idx = candidate.rfind("\n")
-                if nl_idx > max_length // 3:
-                    split_at = nl_idx + 1
-                else:
-                    # Try space
-                    space_idx = candidate.rfind(" ")
-                    if space_idx > max_length // 3:
-                        split_at = space_idx + 1
-                    else:
-                        split_at = max_length
+        # Shrink split point if Markdown -> HTML expansion exceeds Telegram HTML limit
+        while piece and len(markdown_to_telegram_html(piece)) > html_max_length:
+            html_len = len(markdown_to_telegram_html(piece))
+            # Scale down proportionally (with safety margin) so we converge in 1-2 iterations
+            next_limit = max(1, min(split_at - 1, int(split_at * (html_max_length / html_len) * 0.92)))
+            split_at = _find_split_point(remaining, next_limit)
+            piece = remaining[:split_at].rstrip()
+            if split_at <= 1:
+                break
 
-        chunks.append(remaining[:split_at].rstrip())
+        if not piece:
+            # Edge case: whitespace-only prefix
+            split_at = max(1, split_at)
+            piece = remaining[:split_at]
+
+        chunks.append(piece)
         remaining = remaining[split_at:].lstrip()
 
     return chunks
@@ -375,14 +404,14 @@ async def safe_edit(
                 formatted_text = markdown_to_telegram_html(text)
                 edit_text = (
                     formatted_text
-                    if len(formatted_text) <= TELEGRAM_MAX_LENGTH
-                    else formatted_text[: TELEGRAM_MAX_LENGTH - 10] + "..."
+                    if len(formatted_text) <= TELEGRAM_HTML_MAX_LENGTH
+                    else formatted_text[: TELEGRAM_HTML_MAX_LENGTH - 20] + "..."
                 )
                 edit_text = sanitize_and_balance_html(edit_text)
                 await msg.edit_text(edit_text, parse_mode="HTML", reply_markup=reply_markup)
                 return True
             else:
-                edit_text = text if len(text) <= TELEGRAM_MAX_LENGTH else text[:TELEGRAM_MAX_LENGTH - 10] + "..."
+                edit_text = text if len(text) <= TELEGRAM_HTML_MAX_LENGTH else text[:TELEGRAM_HTML_MAX_LENGTH - 20] + "..."
                 await msg.edit_text(edit_text, parse_mode=parse_mode, reply_markup=reply_markup)
                 return True
         except BadRequest as e:
@@ -392,7 +421,7 @@ async def safe_edit(
             if "can't parse entities" in err_str or "tag" in err_str or "formatting" in err_str or "entity" in err_str:
                 logger.debug("Formatting parse failed on edit (%s), falling back to plain text", e)
                 try:
-                    plain_text = text if len(text) <= TELEGRAM_MAX_LENGTH else text[:TELEGRAM_MAX_LENGTH - 10] + "..."
+                    plain_text = text if len(text) <= TELEGRAM_HTML_MAX_LENGTH else text[:TELEGRAM_HTML_MAX_LENGTH - 20] + "..."
                     await msg.edit_text(plain_text, parse_mode=None, reply_markup=reply_markup)
                     return True
                 except Exception:
@@ -535,16 +564,16 @@ class RateLimitedMessageUpdater:
                     formatted_text = markdown_to_telegram_html(text)
                     edit_text = (
                         formatted_text
-                        if len(formatted_text) <= TELEGRAM_MAX_LENGTH
-                        else formatted_text[: TELEGRAM_MAX_LENGTH - 10] + "..."
+                        if len(formatted_text) <= TELEGRAM_HTML_MAX_LENGTH
+                        else formatted_text[: TELEGRAM_HTML_MAX_LENGTH - 20] + "..."
                     )
                     edit_text = sanitize_and_balance_html(edit_text)
                     await self.message.edit_text(edit_text, parse_mode="HTML", reply_markup=self.reply_markup)
                 else:
                     edit_text = (
                         text
-                        if len(text) <= TELEGRAM_MAX_LENGTH
-                        else text[: TELEGRAM_MAX_LENGTH - 10] + "..."
+                        if len(text) <= TELEGRAM_HTML_MAX_LENGTH
+                        else text[: TELEGRAM_HTML_MAX_LENGTH - 20] + "..."
                     )
                     await self.message.edit_text(edit_text, parse_mode=parse_mode, reply_markup=self.reply_markup)
 
@@ -559,8 +588,8 @@ class RateLimitedMessageUpdater:
                     try:
                         plain_text = (
                             text
-                            if len(text) <= TELEGRAM_MAX_LENGTH
-                            else text[: TELEGRAM_MAX_LENGTH - 10] + "..."
+                            if len(text) <= TELEGRAM_HTML_MAX_LENGTH
+                            else text[: TELEGRAM_HTML_MAX_LENGTH - 20] + "..."
                         )
                         await self.message.edit_text(plain_text, parse_mode=None, reply_markup=self.reply_markup)
                         self.last_text = text

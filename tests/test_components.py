@@ -1505,6 +1505,24 @@ x < 10 && y > 20
 
         asyncio.run(run_test())
 
+    def test_split_message_respects_html_expansion(self):
+        from src.formatters import markdown_to_telegram_html, TELEGRAM_HTML_MAX_LENGTH
+
+        # Raw text is < 3500 chars, but dense `code` + **bold** expands past 4000 chars in HTML
+        line = "- **Item** com `codigo_inline` e **outro** `tag` e `valor`\n"
+        dense_md = line * 55
+        self.assertLess(len(dense_md), 3500)
+        self.assertGreater(len(markdown_to_telegram_html(dense_md)), TELEGRAM_HTML_MAX_LENGTH)
+
+        chunks = split_message(dense_md)
+        self.assertGreaterEqual(len(chunks), 2)
+        for chunk in chunks:
+            self.assertLessEqual(len(markdown_to_telegram_html(chunk)), TELEGRAM_HTML_MAX_LENGTH)
+
+        # Ensure zero content loss across split chunks
+        rejoined_lines = [l for c in chunks for l in c.splitlines() if l.strip()]
+        self.assertEqual(len(rejoined_lines), 55)
+
 
 if __name__ == "__main__":
     unittest.main()
