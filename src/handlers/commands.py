@@ -6,14 +6,14 @@ import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
-from telegram import Update, BotCommand, BotCommandScopeChat, MessageEntity
+from telegram import Update, BotCommand, BotCommandScopeChat, MessageEntity, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.ext import CommandHandler, ContextTypes
 
 from ..config import AGY_BIN_PATH, FORUM_GROUP_ID, PROJECT_ROOT
 from ..auth import restricted
 from ..session_manager import session_manager, SessionState
 from ..formatters import safe_reply, safe_send, safe_edit, format_usage_data, split_message
-from ..antigravity_runner import get_usage
+from ..antigravity_runner import get_usage, list_models
 from ..device_stats import format_device_stats
 from ..scheduler import scheduler_service
 from ..mesh_server import (
@@ -70,7 +70,9 @@ BOT_COMMANDS = [
     BotCommand("resume", "Resume a previous conversation (ID or number)"),
     BotCommand("cd", "Change working directory"),
     BotCommand("autopilot", "Toggle tool auto-approval (on/off)"),
-    BotCommand("mode", "Set execution mode (plan/accept-edits/clear)"),
+    BotCommand("mode", "Set execution mode (plan/accept-edits/auto/clear)"),
+    BotCommand("model", "Select AI model for this session"),
+    BotCommand("effort", "Set reasoning effort (none/low/medium/high/xhigh/max)"),
     BotCommand("restart", "Restart UziClaw service"),
     BotCommand("shutdown", "Stop/shutdown UziClaw service completely"),
     BotCommand("id", "Show numeric Telegram User ID"),
@@ -110,7 +112,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• `/resume <id|number>` - Resume a past conversation (e.g. `/resume_1`)\n"
         "• `/cd <path>` - Change working directory\n"
         "• `/autopilot <on|off>` - Toggle tool auto-approvals\n"
-        "• `/mode <plan|accept-edits|clear>` - Set agent execution mode\n"
+        "• `/mode <plan|accept-edits|auto|clear>` - Set agent execution mode\n"
+        "• `/model [id|clear]` - Select or reset AI model\n"
+        "• `/effort [none|low|medium|high|xhigh|max|clear]` - Set reasoning effort\n"
         "• `/help` - Show this help message"
     )
     await safe_reply(msg, text)
@@ -157,6 +161,8 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         f"• **Terminal Mode:** {terminal_str}\n"
         f"• **Autopilot:** {autopilot_str}\n"
         f"• **Mode:** `{session.mode or 'default'}`\n"
+        f"• **Model:** `{session.model or 'default'}`\n"
+        f"• **Effort:** `{session.effort or 'default'}`\n"
         f"• **CLI Binary:** `{AGY_BIN_PATH}`"
     )
     await safe_reply(msg, text)
@@ -524,30 +530,211 @@ async def cmd_autopilot(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await safe_reply(msg, "Usage: `/autopilot <on|off>`")
 
 
+VALID_MODES = ("plan", "accept-edits", "auto")
+VALID_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
+
+
+def _get_list_models_func():
+    import sys
+    bot_mod = sys.modules.get("src.bot")
+    if bot_mod and hasattr(bot_mod, "list_models"):
+        return getattr(bot_mod, "list_models")
+    return list_models
+
+
 @restricted
 @group_routed
 async def cmd_mode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Set execution mode: plan, accept-edits, or clear."""
+    """Set execution mode: plan, accept-edits, auto, or clear."""
     msg = update.effective_message
     if not msg:
         return
 
     session = get_session_from_update(update)
     if not context.args:
-        await safe_reply(msg, f"Current mode: `{session.mode or 'default'}`\nUsage: `/mode <plan|accept-edits|clear>`")
+        await safe_reply(
+            msg,
+            f"Current mode: `{session.mode or 'default'}`\nUsage: `/mode <plan|accept-edits|auto|clear>`",
+        )
         return
 
     mode_arg = context.args[0].lower()
-    if mode_arg in ("clear", "none", "reset"):
+    if mode_arg in ("clear", "none", "reset", "default"):
         session.mode = None
         session_manager.save_session(session)
         await safe_reply(msg, "🔄 Mode reset to default.")
-    elif mode_arg in ("plan", "accept-edits"):
+    elif mode_arg in VALID_MODES:
         session.mode = mode_arg
         session_manager.save_session(session)
         await safe_reply(msg, f"⚙️ Mode set to: `{session.mode}`")
     else:
-        await safe_reply(msg, "Invalid mode. Choose `plan`, `accept-edits`, or `clear`.")
+        await safe_reply(msg, "Invalid mode. Choose `plan`, `accept-edits`, `auto`, or `clear`.")
+
+
+@restricted
+@group_routed
+async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Select or view the AI model for the current session."""
+    msg = update.effective_message
+    if not msg:
+        return
+
+    session = get_session_from_update(update)
+    if context.args:
+        arg = context.args[0].strip()
+        if arg.lower() in ("clear", "none", "reset", "default"):
+            session.model = None
+            session_manager.save_session(session)
+            await safe_reply(msg, "🔄 Model reset to default.")
+            return
+
+        session.model = arg
+        session_manager.save_session(session)
+        await safe_reply(msg, f"🤖 Model set to: `{session.model}`")
+        return
+
+    status_msg = await safe_reply(msg, "⏳ Fetching available models from `agy`...")
+    list_fn = _get_list_models_func()
+    models = await list_fn()
+
+    current = session.model or "default"
+    header = (
+        f"🤖 **Model Selection**\n\n"
+        f"• **Current:** `{current}`\n"
+        f"Use `/model <id>`, `/model clear`, or tap a model below:"
+    )
+
+    rows: list[list[InlineKeyboardButton]] = []
+    row: list[InlineKeyboardButton] = []
+    for model_id, display_name in models:
+        cb_data = f"model_set:{model_id}"
+        if len(cb_data.encode("utf-8")) > 64:
+            continue
+        prefix = "✅ " if session.model == model_id else ""
+        label = f"{prefix}{display_name}"
+        row.append(InlineKeyboardButton(label, callback_data=cb_data))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+
+    clear_prefix = "✅ " if not session.model else ""
+    rows.append([InlineKeyboardButton(f"{clear_prefix}🔄 Default (clear)", callback_data="model_set:__clear__")])
+    markup = InlineKeyboardMarkup(rows)
+
+    if not models:
+        header = (
+            f"🤖 **Model Selection**\n\n"
+            f"• **Current:** `{current}`\n"
+            f"⚠️ Could not fetch model list from `agy`. You can still set one directly with `/model <id>` or `/model clear`."
+        )
+
+    if status_msg:
+        edited = await safe_edit(status_msg, header, reply_markup=markup)
+        if not edited:
+            await safe_reply(msg, header, reply_markup=markup)
+    else:
+        await safe_reply(msg, header, reply_markup=markup)
+
+
+@restricted
+async def handle_model_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle inline button selection for /model."""
+    query = update.callback_query
+    if not query or not query.data or not query.data.startswith("model_set:"):
+        return
+
+    chosen = query.data.split(":", 1)[1].strip()
+    session = get_session_from_update(update)
+
+    if chosen == "__clear__":
+        session.model = None
+        session_manager.save_session(session)
+        await query.answer("🔄 Model reset to default")
+        if query.message:
+            await safe_edit(query.message, "🔄 **Model reset to default.**", reply_markup=None)
+    else:
+        session.model = chosen
+        session_manager.save_session(session)
+        await query.answer(f"🤖 Model: {chosen}")
+        if query.message:
+            await safe_edit(query.message, f"🤖 **Model set to:** `{chosen}`", reply_markup=None)
+
+
+@restricted
+@group_routed
+async def cmd_effort(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Set or view the reasoning effort level for the current session."""
+    msg = update.effective_message
+    if not msg:
+        return
+
+    session = get_session_from_update(update)
+    if context.args:
+        arg = context.args[0].strip().lower()
+        if arg in ("clear", "reset", "default"):
+            session.effort = None
+            session_manager.save_session(session)
+            await safe_reply(msg, "🔄 Reasoning effort reset to default.")
+            return
+        if arg in VALID_EFFORTS:
+            session.effort = arg
+            session_manager.save_session(session)
+            await safe_reply(msg, f"🧠 Reasoning effort set to: `{session.effort}`")
+            return
+        await safe_reply(
+            msg,
+            "Invalid effort level. Choose `none`, `low`, `medium`, `high`, `xhigh`, `max`, or `clear`.",
+        )
+        return
+
+    current = session.effort or "default"
+    rows: list[list[InlineKeyboardButton]] = []
+    row: list[InlineKeyboardButton] = []
+    for level in VALID_EFFORTS:
+        prefix = "✅ " if session.effort == level else ""
+        row.append(InlineKeyboardButton(f"{prefix}{level}", callback_data=f"effort_set:{level}"))
+        if len(row) == 3:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    clear_prefix = "✅ " if not session.effort else ""
+    rows.append([InlineKeyboardButton(f"{clear_prefix}🔄 Default (clear)", callback_data="effort_set:__clear__")])
+
+    text = (
+        f"🧠 **Reasoning Effort**\n\n"
+        f"• **Current:** `{current}`\n"
+        f"Use `/effort <none|low|medium|high|xhigh|max|clear>` or tap below:"
+    )
+    await safe_reply(msg, text, reply_markup=InlineKeyboardMarkup(rows))
+
+
+@restricted
+async def handle_effort_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle inline button selection for /effort."""
+    query = update.callback_query
+    if not query or not query.data or not query.data.startswith("effort_set:"):
+        return
+
+    chosen = query.data.split(":", 1)[1].strip().lower()
+    session = get_session_from_update(update)
+
+    if chosen == "__clear__":
+        session.effort = None
+        session_manager.save_session(session)
+        await query.answer("🔄 Effort reset to default")
+        if query.message:
+            await safe_edit(query.message, "🔄 **Reasoning effort reset to default.**", reply_markup=None)
+    elif chosen in VALID_EFFORTS:
+        session.effort = chosen
+        session_manager.save_session(session)
+        await query.answer(f"🧠 Effort: {chosen}")
+        if query.message:
+            await safe_edit(query.message, f"🧠 **Reasoning effort set to:** `{chosen}`", reply_markup=None)
+    else:
+        await query.answer("❌ Invalid effort level")
 
 
 @restricted

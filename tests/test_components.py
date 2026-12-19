@@ -1336,6 +1336,175 @@ x < 10 && y > 20
 
         asyncio.run(run_test())
 
+    def test_format_tool_description_agy_1_6_tools(self):
+        """Verify Antigravity 1.6 tool names (read_file/edit_file/write_file + Path, run_workflow, etc.)."""
+        self.assertEqual(
+            format_tool_description("read_file", {"Path": "/home/user/project/src/app.py"}),
+            "Lendo `app.py`",
+        )
+        self.assertEqual(
+            format_tool_description("edit_file", {"Path": "/home/user/project/config.yaml"}),
+            "Editando `config.yaml`",
+        )
+        self.assertEqual(
+            format_tool_description("write_file", {"Path": "/home/user/project/notes.md"}),
+            "Criando `notes.md`",
+        )
+        cmd_desc = format_tool_description(
+            "run_command", {"CommandLine": "pytest -q", "toolSummary": "Run tests"}
+        )
+        self.assertIn("Run tests", cmd_desc)
+        self.assertIn("pytest -q", cmd_desc)
+        self.assertEqual(
+            format_tool_description("run_workflow", {"Description": "Audit codebase"}),
+            "Executando workflow: Audit codebase",
+        )
+        self.assertEqual(
+            format_tool_description("invoke_subagent", {"Role": "Code Reviewer"}),
+            "Subagente: Code Reviewer",
+        )
+        self.assertEqual(format_tool_description("schedule", {}), "Agendando tarefa")
+        self.assertEqual(format_tool_description("update_steps", {}), "Atualizando checklist")
+
+    def test_parse_models_output_and_list_models(self):
+        """Verify parsing of `agy models` stdout with spinner frames and ANSI sequences."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from src.antigravity_runner import parse_models_output, list_models
+
+        raw = (
+            "\r⠋ Fetching available models...\r⠙ Fetching available models..."
+            "\r\x1b[0mgemini-4-neon-high            Gemini Neon (High)\n"
+            "gemini-helium-xhigh\tGemini Helium (XHigh)\n"
+            "gemini-pro-orchestrator-neon  Orchestrator (Neon)\n"
+            "claude-opus-5-5-high\tClaude Opus 5.5 (High)\n"
+        )
+        parsed = parse_models_output(raw)
+        self.assertEqual(
+            parsed,
+            [
+                ("gemini-4-neon-high", "Gemini Neon (High)"),
+                ("gemini-helium-xhigh", "Gemini Helium (XHigh)"),
+                ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+                ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+            ],
+        )
+
+        async def run_list():
+            fake_proc = MagicMock()
+            fake_proc.communicate = AsyncMock(return_value=(raw.encode("utf-8"), b""))
+            with patch("asyncio.create_subprocess_exec", new_callable=AsyncMock, return_value=fake_proc):
+                res = await list_models(bin_path="agy")
+                self.assertEqual(len(res), 4)
+                self.assertEqual(res[1][0], "gemini-helium-xhigh")
+
+        asyncio.run(run_list())
+
+    def test_mode_auto_model_and_effort_commands(self):
+        """Verify /mode auto, /model, /effort commands and inline callbacks."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from src.handlers.commands import (
+            cmd_mode,
+            cmd_model,
+            handle_model_callback,
+            cmd_effort,
+            handle_effort_callback,
+        )
+        from src.session_manager import session_manager
+
+        def make_update(chat_id: int = 999888):
+            user = MagicMock(id=12345, username="tester", first_name="Test")
+            chat = MagicMock(id=chat_id, type="private", is_forum=False)
+            msg = MagicMock(message_thread_id=None, is_topic_message=False)
+            msg.reply_text = AsyncMock()
+            update = MagicMock(effective_user=user, effective_chat=chat, effective_message=msg)
+            return update, msg
+
+        async def run_test():
+            try:
+                with patch("src.auth.is_user_authorized", return_value=True), \
+                     patch.object(session_manager, "save_session"):
+                    # 1. /mode auto
+                    upd, msg = make_update()
+                    ctx = MagicMock(args=["auto"])
+                    await cmd_mode(upd, ctx)
+                    sess = session_manager.get_session(999888, None)
+                    self.assertEqual(sess.mode, "auto")
+
+                    # 2. /model <id> and /model clear
+                    upd, msg = make_update()
+                    await cmd_model(upd, MagicMock(args=["gemini-helium-high"]))
+                    self.assertEqual(sess.model, "gemini-helium-high")
+
+                    upd, msg = make_update()
+                    await cmd_model(upd, MagicMock(args=["clear"]))
+                    self.assertIsNone(sess.model)
+
+                    # 3. /model without args renders inline buttons
+                    upd, msg = make_update()
+                    status_msg = MagicMock()
+                    status_msg.edit_text = AsyncMock()
+                    msg.reply_text = AsyncMock(return_value=status_msg)
+                    sample_models = [
+                        ("gemini-4-neon-high", "Gemini Neon (High)"),
+                        ("gemini-helium-high", "Gemini Helium (High)"),
+                    ]
+                    with patch("src.bot.list_models", new_callable=AsyncMock, return_value=sample_models):
+                        await cmd_model(upd, MagicMock(args=[]))
+                    self.assertTrue(status_msg.edit_text.called)
+                    markup = status_msg.edit_text.call_args.kwargs.get("reply_markup")
+                    self.assertIsNotNone(markup)
+                    cb_values = [btn.callback_data for row in markup.inline_keyboard for btn in row]
+                    self.assertIn("model_set:gemini-helium-high", cb_values)
+                    self.assertIn("model_set:__clear__", cb_values)
+
+                    # 4. handle_model_callback sets and clears model
+                    query = MagicMock(data="model_set:gemini-helium-xhigh")
+                    query.answer = AsyncMock()
+                    query.message = MagicMock()
+                    query.message.edit_text = AsyncMock()
+                    cb_upd = MagicMock(
+                        effective_user=MagicMock(id=12345),
+                        effective_chat=MagicMock(id=999888, type="private", is_forum=False),
+                        effective_message=query.message,
+                        callback_query=query,
+                    )
+                    await handle_model_callback(cb_upd, MagicMock())
+                    self.assertEqual(sess.model, "gemini-helium-xhigh")
+
+                    query.data = "model_set:__clear__"
+                    await handle_model_callback(cb_upd, MagicMock())
+                    self.assertIsNone(sess.model)
+
+                    # 5. /effort xhigh, clear, invalid, and callback
+                    upd, msg = make_update()
+                    await cmd_effort(upd, MagicMock(args=["xhigh"]))
+                    self.assertEqual(sess.effort, "xhigh")
+
+                    upd, msg = make_update()
+                    await cmd_effort(upd, MagicMock(args=["invalid_level"]))
+                    self.assertEqual(sess.effort, "xhigh")
+
+                    query_e = MagicMock(data="effort_set:max")
+                    query_e.answer = AsyncMock()
+                    query_e.message = MagicMock()
+                    query_e.message.edit_text = AsyncMock()
+                    cb_upd_e = MagicMock(
+                        effective_user=MagicMock(id=12345),
+                        effective_chat=MagicMock(id=999888, type="private", is_forum=False),
+                        effective_message=query_e.message,
+                        callback_query=query_e,
+                    )
+                    await handle_effort_callback(cb_upd_e, MagicMock())
+                    self.assertEqual(sess.effort, "max")
+
+                    query_e.data = "effort_set:__clear__"
+                    await handle_effort_callback(cb_upd_e, MagicMock())
+                    self.assertIsNone(sess.effort)
+            finally:
+                session_manager._sessions.pop("999888:0", None)
+
+        asyncio.run(run_test())
+
 
 if __name__ == "__main__":
     unittest.main()

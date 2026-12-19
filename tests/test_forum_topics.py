@@ -152,10 +152,20 @@ class TestForumTopics(unittest.TestCase):
             FORUM_TOPIC_ICONS["video"],
         )
 
-        # Document: python script -> code
+        # Document: python script -> code (legacy view_file & new read_file)
         self.assertEqual(
             get_topic_icon_id("[Attached Document: /path/doc_123_main.py (Use view_file)]"),
             FORUM_TOPIC_ICONS["code"],
+        )
+        self.assertEqual(
+            get_topic_icon_id("[Attached Document: /path/doc_123_main.py (Use read_file to inspect)]"),
+            FORUM_TOPIC_ICONS["code"],
+        )
+
+        # Document: spreadsheet -> stats
+        self.assertEqual(
+            get_topic_icon_id("[Attached Document: /path/doc_123_budget.xlsx (Use read_file to inspect)]"),
+            FORUM_TOPIC_ICONS["stats"],
         )
 
         # Document: generic -> document

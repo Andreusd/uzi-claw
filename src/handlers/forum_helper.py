@@ -163,12 +163,14 @@ def detect_topic_icon_from_prompt(
         return "🎬", FORUM_TOPIC_ICONS["video"]
 
     if cleaned.startswith("[Attached Document:"):
-        doc_m = re.search(r"doc_\d+_(.+?)(?:\s+\(Use view_file|\n)", cleaned)
+        doc_m = re.search(r"doc_\d+_(.+?)(?:\s+\(Use (?:read_file|view_file)|\n)", cleaned)
         doc_name = doc_m.group(1).lower() if doc_m else ""
         if any(doc_name.endswith(ext) for ext in [".py", ".js", ".ts", ".sh", ".json", ".yaml", ".yml", ".sql", ".c", ".cpp", ".rs", ".go"]):
             return "💻", FORUM_TOPIC_ICONS["code"]
         if any(doc_name.endswith(ext) for ext in [".pdf", ".epub", ".mobi"]):
             return "📚", FORUM_TOPIC_ICONS["books"]
+        if any(doc_name.endswith(ext) for ext in [".xlsx", ".xls", ".ods"]):
+            return "📈", FORUM_TOPIC_ICONS["stats"]
         return "📁", FORUM_TOPIC_ICONS["document"]
 
     # 2. Check if the text starts with an explicit emoji
@@ -276,7 +278,7 @@ def generate_topic_name(prompt_text: str, default_prefix: str = "Conversa") -> s
         return title[:128]
 
     if cleaned.startswith("[Attached Document:"):
-        doc_m = re.search(r"doc_\d+_(.+?)(?:\s+\(Use view_file|\n)", cleaned)
+        doc_m = re.search(r"doc_\d+_(.+?)(?:\s+\(Use (?:read_file|view_file)|\n)", cleaned)
         if doc_m:
             title = doc_m.group(1)
         else:

@@ -143,7 +143,7 @@ async def prepare_prompt_from_messages(
             caption = _clean_text(msg.caption)
             caption_part = f"\nUser's note: {caption}" if caption else ""
             prompt_text = (
-                f"[Attached Voice Note: {local_path} (Use view_file to inspect/listen)]\n\n"
+                f"[Attached Voice Note: {local_path} (Use read_file to inspect/listen)]\n\n"
                 f"The user sent a voice message. Please listen to or inspect this audio file and respond to the user's spoken request.{caption_part}"
             )
             return prompt_text, "🎙️ Processing voice message..."
@@ -158,7 +158,7 @@ async def prepare_prompt_from_messages(
             caption = _clean_text(msg.caption)
             user_request = caption if caption else "Please inspect the attached image and assist me with it."
             prompt_text = (
-                f"[Attached Image: {local_path} (Use view_file to inspect)]\n\n"
+                f"[Attached Image: {local_path} (Use read_file to inspect)]\n\n"
                 f"{user_request}"
             )
             return prompt_text, "🖼️ Processing image..."
@@ -173,7 +173,7 @@ async def prepare_prompt_from_messages(
             caption = _clean_text(msg.caption)
             caption_part = f"\nUser's note: {caption}" if caption else ""
             prompt_text = (
-                f"[Attached Audio File: {local_path} (Use view_file to inspect/listen)]\n\n"
+                f"[Attached Audio File: {local_path} (Use read_file to inspect/listen)]\n\n"
                 f"Please listen to or analyze this audio file and assist me with it.{caption_part}"
             )
             return prompt_text, "🎵 Processing audio file..."
@@ -189,7 +189,7 @@ async def prepare_prompt_from_messages(
             caption = _clean_text(msg.caption)
             user_request = caption if caption else f"Please inspect the attached file ({orig_name})."
             prompt_text = (
-                f"[Attached Document: {local_path} (Use view_file to inspect)]\n\n"
+                f"[Attached Document: {local_path} (Use read_file to inspect)]\n\n"
                 f"{user_request}"
             )
             return prompt_text, f"📄 Processing document ({orig_name})..."
@@ -206,7 +206,7 @@ async def prepare_prompt_from_messages(
             caption = _clean_text(msg.caption)
             user_request = caption if caption else "Please inspect the attached video and assist me with it."
             prompt_text = (
-                f"[Attached Video: {local_path} (Use view_file to inspect)]\n\n"
+                f"[Attached Video: {local_path} (Use read_file to inspect)]\n\n"
                 f"{user_request}"
             )
             return prompt_text, "🎬 Processing video..."
@@ -264,13 +264,13 @@ async def prepare_prompt_from_messages(
     attachment_lines = []
     for _, path, kind, orig_name in download_tasks:
         if kind == "image":
-            attachment_lines.append(f"[Attached Image: {path} (Use view_file to inspect)]")
+            attachment_lines.append(f"[Attached Image: {path} (Use read_file to inspect)]")
         elif kind == "document":
-            attachment_lines.append(f"[Attached Document: {path} (Use view_file to inspect)]")
+            attachment_lines.append(f"[Attached Document: {path} (Use read_file to inspect)]")
         elif kind == "audio":
-            attachment_lines.append(f"[Attached Audio File: {path} (Use view_file to inspect/listen)]")
+            attachment_lines.append(f"[Attached Audio File: {path} (Use read_file to inspect/listen)]")
         elif kind == "video":
-            attachment_lines.append(f"[Attached Video: {path} (Use view_file to inspect)]")
+            attachment_lines.append(f"[Attached Video: {path} (Use read_file to inspect)]")
 
     img_count = sum(1 for _, _, k, _ in download_tasks if k == "image")
     if combined_caption:

@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -404,4 +405,55 @@ async def get_usage(bin_path: str = AGY_BIN_PATH) -> tuple[Optional[dict], Optio
     except Exception as e:
         logger.error("Failed to fetch usage from agy: %s", e)
         return None, None
+
+
+_RE_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_RE_MODEL_LINE = re.compile(r"^([a-z0-9][a-z0-9._-]+)(?:\t+|\s{2,})(.+)$")
+
+
+def parse_models_output(raw_text: str) -> list[tuple[str, str]]:
+    """Parse stdout from `agy models` into a list of (model_id, display_name) pairs."""
+    models: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    if not raw_text:
+        return models
+
+    for raw_line in raw_text.splitlines():
+        segment = raw_line.split("\r")[-1]
+        cleaned = _RE_ANSI_ESCAPE.sub("", segment).strip()
+        if not cleaned:
+            continue
+        m = _RE_MODEL_LINE.match(cleaned)
+        if not m:
+            continue
+        model_id = m.group(1).strip()
+        display_name = m.group(2).strip()
+        if model_id and model_id not in seen:
+            seen.add(model_id)
+            models.append((model_id, display_name))
+
+    return models
+
+
+async def list_models(bin_path: str = AGY_BIN_PATH) -> list[tuple[str, str]]:
+    """Fetch available models from Antigravity CLI using `agy models`."""
+    cmd = [bin_path, "models"]
+    try:
+        extra_kwargs: dict[str, Any] = {}
+        if sys.platform == "win32":
+            extra_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            extra_kwargs["env"] = _win32_agy_env()
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=SUBPROCESS_STREAM_LIMIT,
+            **extra_kwargs,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+        return parse_models_output(stdout.decode(errors="replace"))
+    except Exception as e:
+        logger.error("Failed to fetch models from agy: %s", e)
+        return []
 

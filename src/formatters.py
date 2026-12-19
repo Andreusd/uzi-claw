@@ -592,23 +592,32 @@ def format_tool_description(name: str, params: Optional[dict[str, Any]] = None) 
         if cmd:
             first_line = cmd.splitlines()[0]
             cmd_preview = first_line if len(first_line) <= 40 else first_line[:37] + "..."
-            if action:
-                return f"{action} (`$ {cmd_preview}`)"
+            label = action or summary
+            if label:
+                return f"{label} (`$ {cmd_preview}`)"
             return f"`$ {cmd_preview}`"
-        return action or "Executando comando no terminal"
+        return action or summary or "Executando comando no terminal"
 
-    if name in ("view_file", "replace_file_content", "write_to_file"):
-        path_val = params.get("TargetFile") or params.get("AbsolutePath") or ""
+    if name in (
+        "read_file",
+        "view_file",
+        "edit_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "write_file",
+        "write_to_file",
+    ):
+        path_val = params.get("Path") or params.get("TargetFile") or params.get("AbsolutePath") or ""
         fname = Path(path_val).name if path_val else ""
         if fname:
-            if name == "view_file":
+            if name in ("read_file", "view_file"):
                 verb = "Lendo"
-            elif name == "replace_file_content":
+            elif name in ("edit_file", "replace_file_content", "multi_replace_file_content"):
                 verb = "Editando"
             else:
                 verb = "Criando"
             return f"{verb} `{fname}`"
-        return action or "Acessando arquivo"
+        return action or summary or "Acessando arquivo"
 
     if name == "search_web":
         query = params.get("query", "").strip()
@@ -622,8 +631,30 @@ def format_tool_description(name: str, params: Optional[dict[str, Any]] = None) 
         url_preview = url if len(url) <= 35 else url[:32] + "..."
         return f"Lendo página: `{url_preview}`"
 
+    if name == "run_workflow":
+        desc = (params.get("Description") or "").strip()
+        if desc:
+            desc_preview = desc if len(desc) <= 40 else desc[:37] + "..."
+            return f"Executando workflow: {desc_preview}"
+        return action or summary or "Executando workflow"
+
+    if name == "schedule":
+        return action or summary or "Agendando tarefa"
+
+    if name == "update_steps":
+        return action or summary or "Atualizando checklist"
+
+    if name == "swarm":
+        return action or summary or "Coordenando swarm"
+
+    if name == "generate_image":
+        return action or summary or "Gerando imagem"
+
     if name in ("invoke_subagent", "define_subagent", "manage_subagents"):
-        return action or "Gerenciando subagente"
+        role = (params.get("Role") or "").strip()
+        if name == "invoke_subagent" and role:
+            return f"Subagente: {role}"
+        return action or summary or "Gerenciando subagente"
 
     if action:
         return action

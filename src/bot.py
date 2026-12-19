@@ -27,7 +27,7 @@ from .formatters import (
     format_terminal_output,
     RateLimitedMessageUpdater,
 )
-from .antigravity_runner import get_usage
+from .antigravity_runner import get_usage, list_models
 from .device_stats import format_device_stats
 from .scheduler import (
     schedule_store,
@@ -57,6 +57,10 @@ from .handlers import (
     cmd_cd,
     cmd_autopilot,
     cmd_mode,
+    cmd_model,
+    handle_model_callback,
+    cmd_effort,
+    handle_effort_callback,
     cmd_recent,
     cmd_resume,
     cmd_restart,
@@ -232,6 +236,10 @@ def create_application() -> Application:
     app.add_handler(CommandHandler("cd", cmd_cd))
     app.add_handler(CommandHandler("autopilot", cmd_autopilot))
     app.add_handler(CommandHandler("mode", cmd_mode))
+    app.add_handler(CommandHandler("model", cmd_model))
+    app.add_handler(CallbackQueryHandler(handle_model_callback, pattern=r"^model_set:"))
+    app.add_handler(CommandHandler("effort", cmd_effort))
+    app.add_handler(CallbackQueryHandler(handle_effort_callback, pattern=r"^effort_set:"))
     app.add_handler(CommandHandler("recent", cmd_recent))
     app.add_handler(ResumeCommandHandler(cmd_resume))
     app.add_handler(CommandHandler("restart", cmd_restart))
@@ -284,6 +292,10 @@ __all__ = [
     "cmd_cd",
     "cmd_autopilot",
     "cmd_mode",
+    "cmd_model",
+    "handle_model_callback",
+    "cmd_effort",
+    "handle_effort_callback",
     "cmd_recent",
     "cmd_resume",
     "cmd_restart",
@@ -318,4 +330,5 @@ __all__ = [
     "MEDIA_DIR",
     "load_authorized_users",
     "get_usage",
+    "list_models",
 ]
