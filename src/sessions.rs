@@ -31,10 +31,22 @@ pub struct SessionState {
     pub cancel_requested: bool,
     pub queued_count: usize,
     pub queue_generation: u64,
+    pub updated_at: f64,
     pub recent_conversations: Vec<String>,
     pub runner_control: RunControl,
     pub background_controls: Vec<RunControl>,
     pub terminal_runner: TerminalRunner,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayActivity {
+    pub is_running: bool,
+    pub description: String,
+    pub conversation_id: Option<String>,
+    pub cwd: Option<String>,
+    pub autopilot: Option<bool>,
+    pub harness: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,6 +172,7 @@ impl SessionManager {
                 cancel_requested: false,
                 queued_count: 0,
                 queue_generation: 0,
+                updated_at: rec.updated_at,
                 recent_conversations: Vec::new(),
                 runner_control: RunControl::new(),
                 background_controls: Vec::new(),
@@ -185,6 +198,7 @@ impl SessionManager {
                 cancel_requested: false,
                 queued_count: 0,
                 queue_generation: 0,
+                updated_at: now_unix_f64(),
                 recent_conversations: Vec::new(),
                 runner_control: RunControl::new(),
                 background_controls: Vec::new(),
@@ -205,7 +219,11 @@ impl SessionManager {
     }
 
     pub async fn save_handle(&self, handle: &SessionHandle) {
-        let rec = handle.state.lock().await.to_record();
+        let rec = {
+            let mut st = handle.state.lock().await;
+            st.updated_at = now_unix_f64();
+            st.to_record()
+        };
         if let Err(e) = self.db.save_session(&rec) {
             error!("Failed to save session {}: {e}", rec.session_key);
         }
@@ -280,6 +298,7 @@ impl SessionManager {
         out
     }
 
+    #[allow(dead_code)]
     pub async fn any_busy(&self) -> bool {
         let map = self.sessions.read().await;
         for h in map.values() {
@@ -289,5 +308,168 @@ impl SessionManager {
             }
         }
         false
+    }
+
+    #[allow(dead_code)]
+    pub async fn tray_activity(&self, active_mesh_jobs: usize) -> TrayActivity {
+        let handles: Vec<SessionHandle> = self.sessions.read().await.values().cloned().collect();
+
+        let mut latest_idle: Option<(f64, TrayActivity)> = None;
+
+        for h in &handles {
+            let st = h.state.lock().await;
+            if st.terminal_runner.is_running().await {
+                return TrayActivity {
+                    is_running: true,
+                    description: "Running Shell Command".to_string(),
+                    conversation_id: st
+                        .conversation_id
+                        .clone()
+                        .or_else(|| Some("Shell".to_string())),
+                    cwd: Some(st.cwd.clone()),
+                    autopilot: Some(st.autopilot),
+                    harness: Some(st.harness.clone()),
+                };
+            }
+            if st.is_busy || st.runner_control.is_running().await {
+                return TrayActivity {
+                    is_running: true,
+                    description: format!("Processing Agent Turn ({})...", st.harness),
+                    conversation_id: st
+                        .conversation_id
+                        .clone()
+                        .or_else(|| Some("New Turn".to_string())),
+                    cwd: Some(st.cwd.clone()),
+                    autopilot: Some(st.autopilot),
+                    harness: Some(st.harness.clone()),
+                };
+            }
+            for bg in &st.background_controls {
+                if bg.is_running().await {
+                    return TrayActivity {
+                        is_running: true,
+                        description: format!("Processing Agent Turn ({})...", st.harness),
+                        conversation_id: st
+                            .conversation_id
+                            .clone()
+                            .or_else(|| Some("Background Turn".to_string())),
+                        cwd: Some(st.cwd.clone()),
+                        autopilot: Some(st.autopilot),
+                        harness: Some(st.harness.clone()),
+                    };
+                }
+            }
+
+            let candidate = TrayActivity {
+                is_running: false,
+                description: "Online (Idle)".to_string(),
+                conversation_id: st.conversation_id.clone(),
+                cwd: Some(st.cwd.clone()),
+                autopilot: Some(st.autopilot),
+                harness: Some(st.harness.clone()),
+            };
+            let take = latest_idle
+                .as_ref()
+                .map(|(ts, _)| st.updated_at >= *ts)
+                .unwrap_or(true);
+            if take {
+                latest_idle = Some((st.updated_at, candidate));
+            }
+        }
+
+        if active_mesh_jobs > 0 {
+            return TrayActivity {
+                is_running: true,
+                description: format!("Running Mesh Job ({active_mesh_jobs})"),
+                conversation_id: None,
+                cwd: None,
+                autopilot: None,
+                harness: None,
+            };
+        }
+
+        if let Some((_, act)) = latest_idle {
+            return act;
+        }
+
+        if let Ok(mut db_rows) = self.db.list_sessions(1, &self.cfg.default_harness) {
+            if let Some(r) = db_rows.pop() {
+                return TrayActivity {
+                    is_running: false,
+                    description: "Online (Idle)".to_string(),
+                    conversation_id: r.conversation_id,
+                    cwd: Some(r.cwd),
+                    autopilot: Some(r.autopilot),
+                    harness: Some(r.harness),
+                };
+            }
+        }
+
+        TrayActivity {
+            is_running: false,
+            description: "Online (Idle)".to_string(),
+            conversation_id: None,
+            cwd: None,
+            autopilot: None,
+            harness: None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub async fn interrupt_all_running(&self) -> usize {
+        let handles: Vec<SessionHandle> = self.sessions.read().await.values().cloned().collect();
+        let mut interrupted = 0usize;
+        for h in handles {
+            let (main_ctrl, bg_ctrls, term_running) = {
+                let mut st = h.state.lock().await;
+                let term_running = st.terminal_runner.is_running().await;
+                let main_running = st.is_busy || st.runner_control.is_running().await;
+                if term_running || main_running {
+                    st.clear_queue();
+                }
+                if term_running {
+                    let _ = st.terminal_runner.interrupt().await;
+                    interrupted += 1;
+                }
+                let main_ctrl = if main_running {
+                    st.runner_control.mark_cancelled();
+                    Some(st.runner_control.clone())
+                } else {
+                    None
+                };
+                let mut bg_ctrls = Vec::new();
+                for bg in &st.background_controls {
+                    if bg.is_running().await {
+                        bg.mark_cancelled();
+                        bg_ctrls.push(bg.clone());
+                    }
+                }
+                (main_ctrl, bg_ctrls, term_running)
+            };
+            let _ = term_running;
+            if let Some(ctrl) = main_ctrl {
+                let _ = ctrl.cancel().await;
+                interrupted += 1;
+            }
+            for bg in bg_ctrls {
+                let _ = bg.cancel().await;
+                interrupted += 1;
+            }
+        }
+        interrupted
+    }
+
+    #[allow(dead_code)]
+    pub async fn reset_all_conversations(&self) -> usize {
+        let handles: Vec<SessionHandle> = self.sessions.read().await.values().cloned().collect();
+        let count = handles.len();
+        for h in handles {
+            {
+                let mut st = h.state.lock().await;
+                st.reset_conversation();
+            }
+            self.save_handle(&h).await;
+        }
+        count
     }
 }

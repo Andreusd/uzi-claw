@@ -365,6 +365,47 @@ impl MeshService {
         out
     }
 
+    #[allow(dead_code)]
+    pub async fn active_job_count(&self) -> usize {
+        let jobs = self.jobs.lock().await;
+        let mut count = 0usize;
+        for j in jobs.values() {
+            let st = j.lock().await;
+            if !matches!(
+                st.summary.status.as_str(),
+                "completed" | "error" | "cancelled"
+            ) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    #[allow(dead_code)]
+    pub async fn cancel_all_active_jobs(&self) -> usize {
+        let active_ids: Vec<String> = {
+            let jobs = self.jobs.lock().await;
+            let mut ids = Vec::new();
+            for (id, j) in jobs.iter() {
+                let st = j.lock().await;
+                if !matches!(
+                    st.summary.status.as_str(),
+                    "completed" | "error" | "cancelled"
+                ) {
+                    ids.push(id.clone());
+                }
+            }
+            ids
+        };
+        let mut cancelled = 0usize;
+        for id in active_ids {
+            if let Some((true, _)) = self.cancel_job(&id).await {
+                cancelled += 1;
+            }
+        }
+        cancelled
+    }
+
     pub async fn cancel_job(&self, job_id: &str) -> Option<(bool, MeshJobSummary)> {
         let job_arc = self.jobs.lock().await.get(job_id).cloned()?;
         let ctrl = {

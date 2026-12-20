@@ -455,68 +455,136 @@ async fn run_daemon(cfg: Config) -> Result<()> {
     if cfg.enable_tray_icon {
         let web_url = web_ctx.url();
         let web_pin = web_auth.pin();
+
         #[cfg(target_os = "linux")]
-        let tray_res = crate::platform::tray_linux::start_tray(
-            cfg.mesh_node_name.clone(),
-            cfg.icons_dir.clone(),
-            web_url.clone(),
-            web_pin.clone(),
-        )
-        .await;
-        #[cfg(target_os = "windows")]
-        let tray_res = crate::platform::tray_windows::start_tray(
-            cfg.mesh_node_name.clone(),
-            cfg.icons_dir.clone(),
-            web_url.clone(),
-            web_pin.clone(),
-        )
-        .await;
-
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
-        match tray_res {
-            Ok((tray_handle, mut tray_rx)) => {
-                let auth_tray = Arc::clone(&web_auth);
-                let handle_cmd = tray_handle.clone();
-                let url_cmd = web_url.clone();
-                tokio::spawn(async move {
-                    while let Some(cmd) = tray_rx.recv().await {
-                        #[cfg(target_os = "linux")]
+        {
+            let initial_activity = sessions.tray_activity(mesh.active_job_count().await).await;
+            let env_path = cfg.project_root.join(".env");
+            match crate::platform::tray_linux::start_tray(
+                cfg.mesh_node_name.clone(),
+                cfg.icons_dir.clone(),
+                env_path,
+                web_url.clone(),
+                web_pin.clone(),
+                initial_activity.clone(),
+            )
+            .await
+            {
+                Ok((tray_handle, mut tray_rx)) => {
+                    let auth_tray = Arc::clone(&web_auth);
+                    let sess_cmd = Arc::clone(&sessions);
+                    let mesh_cmd = Arc::clone(&mesh);
+                    let handle_cmd = tray_handle.clone();
+                    let url_cmd = web_url.clone();
+                    tokio::spawn(async move {
                         use crate::platform::tray_linux::TrayCommand;
-                        #[cfg(target_os = "windows")]
-                        use crate::platform::tray_windows::TrayCommand;
-                        match cmd {
-                            TrayCommand::ResetPin => {
-                                if let Ok(new_pin) = auth_tray.rotate() {
-                                    handle_cmd.set_web_info(url_cmd.clone(), new_pin);
+                        while let Some(cmd) = tray_rx.recv().await {
+                            match cmd {
+                                TrayCommand::InterruptTask => {
+                                    let sess_count = sess_cmd.interrupt_all_running().await;
+                                    let mesh_count = mesh_cmd.cancel_all_active_jobs().await;
+                                    info!(
+                                        "Tray interrupt completed (sessions={sess_count}, mesh_jobs={mesh_count})"
+                                    );
+                                    let act = sess_cmd
+                                        .tray_activity(mesh_cmd.active_job_count().await)
+                                        .await;
+                                    handle_cmd.set_activity(act);
                                 }
+                                TrayCommand::ResetSession => {
+                                    let count = sess_cmd.reset_all_conversations().await;
+                                    info!("Tray reset {count} active conversation(s)");
+                                    let act = sess_cmd
+                                        .tray_activity(mesh_cmd.active_job_count().await)
+                                        .await;
+                                    handle_cmd.set_activity(act);
+                                }
+                                TrayCommand::ResetPin => {
+                                    if let Ok(new_pin) = auth_tray.rotate() {
+                                        handle_cmd.set_web_info(url_cmd.clone(), new_pin);
+                                    }
+                                }
+                                TrayCommand::Quit => break,
                             }
-                            TrayCommand::Quit => break,
                         }
-                    }
-                });
+                    });
 
-                let sess_tray = Arc::clone(&sessions);
-                tokio::spawn(async move {
-                    #[cfg(target_os = "linux")]
-                    use crate::platform::tray_linux::TrayStatus;
-                    #[cfg(target_os = "windows")]
-                    use crate::platform::tray_windows::TrayStatus;
-                    let mut last_busy = false;
-                    loop {
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                        let busy = sess_tray.any_busy().await;
-                        if busy != last_busy {
-                            last_busy = busy;
-                            tray_handle.set_status(if busy {
-                                TrayStatus::Busy
-                            } else {
-                                TrayStatus::Idle
-                            });
+                    let sess_tray = Arc::clone(&sessions);
+                    let mesh_tray = Arc::clone(&mesh);
+                    let auth_poll = Arc::clone(&web_auth);
+                    let url_poll = web_url.clone();
+                    tokio::spawn(async move {
+                        let mut last_activity = initial_activity;
+                        let mut last_pin = web_pin;
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            let current_pin = auth_poll.pin();
+                            if current_pin != last_pin {
+                                last_pin = current_pin.clone();
+                                tray_handle.set_web_info(url_poll.clone(), current_pin);
+                            }
+                            let act = sess_tray
+                                .tray_activity(mesh_tray.active_job_count().await)
+                                .await;
+                            if act != last_activity {
+                                last_activity = act.clone();
+                                tray_handle.set_activity(act);
+                            }
                         }
-                    }
-                });
+                    });
+                }
+                Err(e) => warn!("System tray unavailable (headless mode): {e}"),
             }
-            Err(e) => warn!("System tray unavailable (headless mode): {e}"),
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            match crate::platform::tray_windows::start_tray(
+                cfg.mesh_node_name.clone(),
+                cfg.icons_dir.clone(),
+                web_url.clone(),
+                web_pin.clone(),
+            )
+            .await
+            {
+                Ok((tray_handle, mut tray_rx)) => {
+                    let auth_tray = Arc::clone(&web_auth);
+                    let handle_cmd = tray_handle.clone();
+                    let url_cmd = web_url.clone();
+                    tokio::spawn(async move {
+                        use crate::platform::tray_windows::TrayCommand;
+                        while let Some(cmd) = tray_rx.recv().await {
+                            match cmd {
+                                TrayCommand::ResetPin => {
+                                    if let Ok(new_pin) = auth_tray.rotate() {
+                                        handle_cmd.set_web_info(url_cmd.clone(), new_pin);
+                                    }
+                                }
+                                TrayCommand::Quit => break,
+                            }
+                        }
+                    });
+
+                    let sess_tray = Arc::clone(&sessions);
+                    tokio::spawn(async move {
+                        use crate::platform::tray_windows::TrayStatus;
+                        let mut last_busy = false;
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            let busy = sess_tray.any_busy().await;
+                            if busy != last_busy {
+                                last_busy = busy;
+                                tray_handle.set_status(if busy {
+                                    TrayStatus::Busy
+                                } else {
+                                    TrayStatus::Idle
+                                });
+                            }
+                        }
+                    });
+                }
+                Err(e) => warn!("System tray unavailable (headless mode): {e}"),
+            }
         }
     }
 
