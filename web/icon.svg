@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <radialGradient id="bodyGrad" cx="50%" cy="35%" r="60%">
+      <stop offset="0%" stop-color="#ff7038"/>
+      <stop offset="70%" stop-color="#eb471a"/>
+      <stop offset="100%" stop-color="#a6240a"/>
+    </radialGradient>
+    <linearGradient id="clawGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ff7038"/>
+      <stop offset="55%" stop-color="#eb471a"/>
+      <stop offset="100%" stop-color="#a6240a"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Dark Uzi rounded icon plate -->
+  <rect width="64" height="64" rx="16" fill="#0b0e14"/>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="none" stroke="#263042" stroke-width="2"/>
+
+  <!-- UziClaw Crab (24x24 coordinates scaled cleanly to 48x48 centered) -->
+  <g transform="translate(8, 9) scale(2)" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Walking legs outline -->
+    <g fill="none" stroke="#330d05" stroke-width="2.6">
+      <polyline points="7.5,13.5 3.8,12.0 1.8,14.2"/>
+      <polyline points="7.5,15.2 3.5,15.5 2.0,18.0"/>
+      <polyline points="8.0,16.8 4.5,18.8 3.5,21.0"/>
+      <polyline points="16.5,13.5 20.2,12.0 22.2,14.2"/>
+      <polyline points="16.5,15.2 20.5,15.5 22.0,18.0"/>
+      <polyline points="16.0,16.8 19.5,18.8 20.5,21.0"/>
+    </g>
+    <!-- Walking legs core -->
+    <g fill="none" stroke="#eb471a" stroke-width="1.5">
+      <polyline points="7.5,13.5 3.8,12.0 1.8,14.2"/>
+      <polyline points="7.5,15.2 3.5,15.5 2.0,18.0"/>
+      <polyline points="8.0,16.8 4.5,18.8 3.5,21.0"/>
+      <polyline points="16.5,13.5 20.2,12.0 22.2,14.2"/>
+      <polyline points="16.5,15.2 20.5,15.5 22.0,18.0"/>
+      <polyline points="16.0,16.8 19.5,18.8 20.5,21.0"/>
+    </g>
+
+    <!-- Claw arms -->
+    <g fill="none" stroke="#330d05" stroke-width="3.2">
+      <path d="M 8.0 13.0 Q 5.5 10.5 4.8 7.5"/>
+      <path d="M 16.0 13.0 Q 18.5 10.5 19.2 7.5"/>
+    </g>
+    <g fill="none" stroke="#eb471a" stroke-width="1.9">
+      <path d="M 8.0 13.0 Q 5.5 10.5 4.8 7.5"/>
+      <path d="M 16.0 13.0 Q 18.5 10.5 19.2 7.5"/>
+    </g>
+
+    <!-- Left pincer -->
+    <g transform="translate(4.5, 6.2) rotate(-10)">
+      <path d="M 0 1.5 C -3.2 0.8 -4.5 -3.2 -1.8 -5.5 C -1.0 -6.2 0.0 -5.8 -0.5 -4.5 C -1.8 -3.0 -1.2 -1.0 0.2 -1.2 C 1.5 -1.0 2.2 -3.0 1.2 -4.8 C 2.0 -5.2 2.8 -4.5 2.5 -3.5 C 3.8 -1.5 2.5 1.2 0 1.5 Z"
+            fill="url(#clawGrad)" stroke="#330d05" stroke-width="0.7"/>
+    </g>
+    <!-- Right pincer -->
+    <g transform="translate(19.5, 6.2) rotate(10) scale(-1, 1)">
+      <path d="M 0 1.5 C -3.2 0.8 -4.5 -3.2 -1.8 -5.5 C -1.0 -6.2 0.0 -5.8 -0.5 -4.5 C -1.8 -3.0 -1.2 -1.0 0.2 -1.2 C 1.5 -1.0 2.2 -3.0 1.2 -4.8 C 2.0 -5.2 2.8 -4.5 2.5 -3.5 C 3.8 -1.5 2.5 1.2 0 1.5 Z"
+            fill="url(#clawGrad)" stroke="#330d05" stroke-width="0.7"/>
+    </g>
+
+    <!-- Eyestalks -->
+    <g fill="none" stroke="#330d05" stroke-width="2.1">
+      <line x1="9.5" y1="11.5" x2="9.2" y2="8.5"/>
+      <line x1="14.5" y1="11.5" x2="14.8" y2="8.5"/>
+    </g>
+    <g fill="none" stroke="#eb471a" stroke-width="1.2">
+      <line x1="9.5" y1="11.5" x2="9.2" y2="8.5"/>
+      <line x1="14.5" y1="11.5" x2="14.8" y2="8.5"/>
+    </g>
+
+    <!-- Eyes -->
+    <circle cx="9.2" cy="7.8" r="1.7" fill="#fafafa" stroke="#330d05" stroke-width="0.6"/>
+    <circle cx="14.8" cy="7.8" r="1.7" fill="#fafafa" stroke="#330d05" stroke-width="0.6"/>
+    <circle cx="9.4" cy="7.8" r="0.75" fill="#1f1f1f"/>
+    <circle cx="14.6" cy="7.8" r="0.75" fill="#1f1f1f"/>
+    <circle cx="9.15" cy="7.55" r="0.25" fill="#ffffff"/>
+    <circle cx="14.35" cy="7.55" r="0.25" fill="#ffffff"/>
+
+    <!-- Carapace (body) -->
+    <ellipse cx="12.0" cy="14.5" rx="5.3" ry="3.8" fill="url(#bodyGrad)" stroke="#330d05" stroke-width="0.7"/>
+    <path d="M 10.6 16.1 Q 12.0 16.9 13.4 16.1" fill="none" stroke="#a6240a" stroke-width="0.8"/>
+  </g>
+</svg>

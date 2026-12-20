@@ -1,0 +1,911 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0e14" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/icon.svg?v=2" type="image/svg+xml" />
+  <title>UziClaw</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --surface: #141923;
+      --surface-2: #1c2331;
+      --border: #263042;
+      --text: #eef3fb;
+      --muted: #8b98b0;
+      --accent: #3b8eff;
+      --cyan: #06b6d4;
+      --amber: #f59e0b;
+      --green: #22c55e;
+      --red: #ef4444;
+      --purple: #a855f7;
+    }
+
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      overscroll-behavior: none;
+    }
+
+    .shell {
+      display: flex; flex-direction: column; height: 100dvh;
+      max-width: 1020px; margin: 0 auto;
+    }
+
+    /* Top Header */
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: max(10px, env(safe-area-inset-top)) 14px 10px;
+      background: rgba(11, 14, 20, 0.94); border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .brand { display: flex; align-items: center; gap: 9px; min-width: 0; }
+    .dot {
+      width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0;
+      background: var(--red); box-shadow: 0 0 8px rgba(239, 68, 68, 0.7);
+      transition: background 0.2s, box-shadow 0.2s;
+    }
+    .dot.ok { background: var(--green); box-shadow: 0 0 8px rgba(34, 197, 94, 0.7); }
+    .dot.busy { background: var(--amber); box-shadow: 0 0 8px rgba(245, 158, 11, 0.8); }
+    .brand-title { font-weight: 800; font-size: 15px; letter-spacing: 0.2px; }
+    .brand-sub { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .top-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+
+    .pill-btn {
+      background: var(--surface); border: 1px solid var(--border); color: var(--text);
+      border-radius: 10px; padding: 6px 10px; font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .pill-btn:hover { background: var(--surface-2); }
+    .pill-btn.primary { background: rgba(59,142,255,0.22); border-color: var(--accent); color: #fff; }
+    .pill-btn.danger { background: rgba(239,68,68,0.18); border-color: rgba(239,68,68,0.55); color: #fca5a5; }
+    .pill-btn.good { background: rgba(34,197,94,0.18); border-color: rgba(34,197,94,0.5); color: #86efac; }
+    .pill-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    /* Content area */
+    .content {
+      flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch;
+      padding: 12px 12px 16px; display: flex; flex-direction: column; gap: 12px;
+      min-height: 0;
+    }
+    .tab-pane { display: none; flex-direction: column; gap: 12px; min-height: 0; }
+    .tab-pane.active { display: flex; flex: 1; }
+
+    /* Cards & Grids */
+    .kpi-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+    @media (min-width: 680px) { .kpi-grid { grid-template-columns: repeat(4, 1fr); } }
+    .kpi-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+      padding: 12px; display: flex; flex-direction: column; gap: 4px;
+    }
+    .kpi-label { font-size: 11px; color: var(--muted); font-weight: 700; text-transform: uppercase; letter-spacing: 0.4px; }
+    .kpi-val { font-size: 22px; font-weight: 800; letter-spacing: -0.4px; }
+    .kpi-sub { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+      padding: 13px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .card-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .card-title { font-size: 13px; font-weight: 700; letter-spacing: 0.2px; }
+    .card-meta { font-size: 11px; color: var(--muted); }
+
+    /* Inputs & Selects */
+    select, input, textarea {
+      background: var(--surface-2); border: 1px solid var(--border); color: var(--text);
+      border-radius: 10px; padding: 8px 10px; font-size: 13px; font-family: inherit; outline: none;
+    }
+    select:focus, input:focus, textarea:focus { border-color: var(--accent); }
+
+    /* Chat View */
+    .chat-controls {
+      display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+      padding: 10px; flex-shrink: 0;
+    }
+    @media (min-width: 720px) { .chat-controls { grid-template-columns: 1.1fr 1.6fr 0.9fr 0.9fr 1.4fr auto; } }
+    .chat-controls select, .chat-controls input { padding: 6px 8px; font-size: 12px; width: 100%; }
+
+    .chat-feed {
+      flex: 1; min-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px;
+      padding: 4px 2px;
+    }
+    .msg {
+      border-radius: 14px; padding: 11px 13px; max-width: 94%; line-height: 1.48; font-size: 13.5px;
+      word-break: break-word;
+    }
+    .msg.user {
+      align-self: flex-end; background: rgba(59, 142, 255, 0.22); border: 1px solid rgba(59, 142, 255, 0.45);
+    }
+    .msg.assistant {
+      align-self: flex-start; background: var(--surface); border: 1px solid var(--border); width: 100%; max-width: 100%;
+    }
+    .msg-meta {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      font-size: 11px; color: var(--muted); margin-bottom: 6px;
+    }
+    .thought-box {
+      font-size: 12px; color: var(--muted); background: rgba(168, 85, 247, 0.08);
+      border-left: 2px solid var(--purple); padding: 6px 9px; border-radius: 6px;
+      margin-bottom: 8px; white-space: pre-wrap; max-height: 110px; overflow-y: auto;
+    }
+    .tool-pills { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 8px; }
+    .tool-pill {
+      font-size: 11px; padding: 3px 8px; border-radius: 999px;
+      background: var(--surface-2); border: 1px solid var(--border); color: var(--cyan);
+    }
+    .tool-pill.done { color: var(--green); border-color: rgba(34,197,94,0.35); }
+    .msg-body pre {
+      background: #080b10; border: 1px solid var(--border); border-radius: 10px;
+      padding: 10px; overflow-x: auto; font-size: 12px; line-height: 1.4;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    .msg-body code {
+      background: rgba(255,255,255,0.08); padding: 1px 5px; border-radius: 5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px;
+    }
+    .msg-body pre code { background: none; padding: 0; }
+
+    .composer {
+      display: flex; gap: 8px; align-items: flex-end; flex-shrink: 0;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 8px;
+    }
+    .composer textarea {
+      flex: 1; resize: none; min-height: 40px; max-height: 140px; border: none;
+      background: transparent; padding: 6px; font-size: 14px;
+    }
+
+    /* Lists & badges */
+    .row-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 10px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .row-main { min-width: 0; flex: 1; }
+    .row-title { font-size: 13px; font-weight: 700; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .row-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; word-break: break-all; }
+    .badge {
+      display: inline-block; font-size: 10.5px; font-weight: 700; padding: 2px 7px;
+      border-radius: 999px; background: rgba(59,142,255,0.18); color: #93c5fd;
+    }
+    .badge.green { background: rgba(34,197,94,0.18); color: #86efac; }
+    .badge.amber { background: rgba(245,158,11,0.2); color: #fcd34d; }
+    .badge.red { background: rgba(239,68,68,0.2); color: #fca5a5; }
+    .badge.purple { background: rgba(168,85,247,0.2); color: #d8b4fe; }
+
+    /* Progress bar */
+    .bar-track { height: 8px; border-radius: 999px; background: var(--bg); overflow: hidden; border: 1px solid var(--border); }
+    .bar-fill { height: 100%; border-radius: 999px; transition: width 0.3s; }
+
+    /* Terminal */
+    .term-out {
+      background: #070a0f; border: 1px solid var(--border); border-radius: 12px;
+      padding: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px; line-height: 1.45; min-height: 180px; max-height: 360px;
+      overflow-y: auto; white-space: pre-wrap; word-break: break-word; color: #d1e3ff;
+    }
+
+    /* Bottom Navigation */
+    .tabbar {
+      display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px;
+      padding: 8px 10px max(10px, env(safe-area-inset-bottom));
+      background: rgba(11, 14, 20, 0.96); border-top: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .tab-btn {
+      background: transparent; border: 1px solid transparent; color: var(--muted);
+      border-radius: 10px; padding: 7px 4px; font-size: 11px; font-weight: 700;
+      cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 2px;
+    }
+    .tab-btn.active { background: rgba(59,142,255,0.18); border-color: rgba(59,142,255,0.45); color: #fff; }
+    .tab-ico { font-size: 16px; line-height: 1; }
+
+    /* PIN Modal */
+    .pin-gate {
+      position: fixed; inset: 0; background: rgba(7, 10, 15, 0.96);
+      display: none; align-items: center; justify-content: center; padding: 20px; z-index: 999;
+    }
+    .pin-gate.open { display: flex; }
+    .pin-card {
+      width: 100%; max-width: 340px; background: var(--surface); border: 1px solid var(--border);
+      border-radius: 18px; padding: 24px 20px; display: flex; flex-direction: column; gap: 14px; text-align: center;
+    }
+    .pin-input {
+      text-align: center; font-size: 26px; font-weight: 800; letter-spacing: 8px;
+      padding: 12px; border-radius: 12px;
+    }
+    .err-txt { color: var(--red); font-size: 12px; min-height: 16px; }
+    .form-grid { display: grid; gap: 8px; }
+    @media (min-width: 640px) { .form-grid.two { grid-template-columns: 1fr 1fr; } }
+  </style>
+</head>
+<body>
+  <div class="pin-gate" id="pinGate">
+    <div class="pin-card">
+      <div style="font-size:32px;">🦀</div>
+      <div style="font-size:18px;font-weight:800;">UziClaw Access</div>
+      <div style="font-size:12px;color:var(--muted);">Enter the 6-digit PIN from tray or <code>uziclaw pin</code></div>
+      <input id="pinInput" class="pin-input" type="password" inputmode="numeric" maxlength="6" placeholder="••••••" autocomplete="one-time-code" />
+      <div class="err-txt" id="pinError"></div>
+      <button class="pill-btn primary" style="padding:11px;font-size:14px;" id="pinSubmit">Unlock</button>
+    </div>
+  </div>
+
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="dot" id="connDot"></span>
+        <div style="min-width:0;">
+          <div class="brand-title">UziClaw <span class="badge purple" id="verBadge">v2.0</span></div>
+          <div class="brand-sub" id="nodeSub">Connecting...</div>
+        </div>
+      </div>
+      <div class="top-actions">
+        <button class="pill-btn" id="refreshBtn" title="Refresh">↻</button>
+        <button class="pill-btn" id="lockBtn" title="Lock">🔒</button>
+      </div>
+    </header>
+
+    <main class="content">
+      <!-- TAB 1: CHAT -->
+      <section class="tab-pane active" id="tab-chat">
+        <div class="chat-controls">
+          <select id="selHarness" title="AI Harness"></select>
+          <select id="selModel" title="Model"><option value="">Default Model</option></select>
+          <select id="selEffort" title="Reasoning Effort">
+            <option value="">Effort: Default</option>
+            <option value="none">none</option>
+            <option value="low">low</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+            <option value="xhigh">xhigh</option>
+            <option value="max">max</option>
+          </select>
+          <select id="selMode" title="Execution Mode">
+            <option value="">Mode: Default</option>
+            <option value="auto">auto</option>
+            <option value="accept-edits">accept-edits</option>
+            <option value="plan">plan</option>
+          </select>
+          <input id="inpCwd" type="text" placeholder="Working directory..." />
+          <div style="display:flex;gap:5px;">
+            <button class="pill-btn" id="btnNewChat" title="New Conversation">＋ New</button>
+          </div>
+        </div>
+
+        <div class="chat-feed" id="chatFeed">
+          <div class="msg assistant">
+            <div class="msg-meta"><span>🦀 UziClaw Multi-Harness</span><span id="convBadge">New session</span></div>
+            <div class="msg-body">Ready! Choose a harness (<b>Antigravity</b>, <b>Claude Code</b>, or <b>Codex</b>) and send a prompt. Responses stream live over WebSocket.</div>
+          </div>
+        </div>
+
+        <div class="composer">
+          <textarea id="chatInput" rows="1" placeholder="Send a prompt to the active harness..."></textarea>
+          <button class="pill-btn danger" id="btnStopTurn" style="display:none;">⏹ Stop</button>
+          <button class="pill-btn primary" id="btnSend">Send ↵</button>
+        </div>
+      </section>
+
+      <!-- TAB 2: SESSIONS & QUOTA -->
+      <section class="tab-pane" id="tab-sessions">
+        <div class="kpi-grid">
+          <div class="kpi-card"><div class="kpi-label">Node</div><div class="kpi-val" id="kpiNode">—</div><div class="kpi-sub" id="kpiHost">—</div></div>
+          <div class="kpi-card"><div class="kpi-label">Harnesses</div><div class="kpi-val" id="kpiHarnesses">—</div><div class="kpi-sub" id="kpiDefaultHarness">—</div></div>
+          <div class="kpi-card"><div class="kpi-label">Sessions</div><div class="kpi-val" id="kpiSessions">0</div><div class="kpi-sub" id="kpiTelegram">—</div></div>
+          <div class="kpi-card"><div class="kpi-label">Mesh &amp; Cron</div><div class="kpi-val" id="kpiMeshSched">—</div><div class="kpi-sub">Peers / Schedules</div></div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">🔌 Installed Harnesses</div>
+            <div class="card-meta">Auto-detected on PATH</div>
+          </div>
+          <div id="harnessList" style="display:flex;flex-direction:column;gap:7px;"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">📊 Model Quota Usage</div>
+            <button class="pill-btn" id="btnRefreshUsage">↻ Check Quota</button>
+          </div>
+          <div id="usageBox" style="display:flex;flex-direction:column;gap:8px;font-size:12.5px;color:var(--muted);">Tap "Check Quota" to query live limits from the active harness.</div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">💬 Active &amp; Recent Sessions</div>
+            <div class="card-meta">Telegram + Web</div>
+          </div>
+          <div id="sessionsList" style="display:flex;flex-direction:column;gap:7px;"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: UZIMESH -->
+      <section class="tab-pane" id="tab-mesh">
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">🕸️ UziMesh LAN Peers</div>
+            <button class="pill-btn" id="btnRefreshMesh">↻ Scan</button>
+          </div>
+          <div id="meshPeers" style="display:flex;flex-direction:column;gap:7px;"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">🚀 Delegate Task to Peer</div>
+            <div class="card-meta">Signed HMAC-SHA256</div>
+          </div>
+          <div class="form-grid">
+            <select id="meshTargetPeer"><option value="">Select peer...</option></select>
+            <textarea id="meshPrompt" rows="2" placeholder="Task prompt to run on remote peer..."></textarea>
+            <div style="display:flex;justify-content:flex-end;">
+              <button class="pill-btn primary" id="btnMeshAsk">Send to Peer</button>
+            </div>
+            <pre id="meshAskOut" class="term-out" style="display:none;min-height:80px;"></pre>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">📋 Recent Incoming Mesh Jobs</div>
+          </div>
+          <div id="meshJobs" style="display:flex;flex-direction:column;gap:7px;"></div>
+        </div>
+      </section>
+
+      <!-- TAB 4: SCHEDULES -->
+      <section class="tab-pane" id="tab-schedules">
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">➕ New Scheduled Task</div>
+          </div>
+          <div class="form-grid two">
+            <select id="schedType">
+              <option value="once">One-shot (e.g. 10m, 2h)</option>
+              <option value="cron">Cron (e.g. 0 9 * * *)</option>
+            </select>
+            <input id="schedExpr" placeholder="10m or 0 9 * * *" />
+          </div>
+          <div class="form-grid">
+            <input id="schedDesc" placeholder="Short description (optional)" />
+            <textarea id="schedPrompt" rows="2" placeholder="Prompt for the agent to run..."></textarea>
+            <div style="display:flex;justify-content:flex-end;">
+              <button class="pill-btn primary" id="btnAddSched">Create Schedule</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">⏰ Scheduled Tasks</div>
+            <button class="pill-btn" id="btnRefreshSched">↻ Refresh</button>
+          </div>
+          <div id="schedulesList" style="display:flex;flex-direction:column;gap:7px;"></div>
+        </div>
+      </section>
+
+      <!-- TAB 5: TERMINAL & SYSTEM -->
+      <section class="tab-pane" id="tab-system">
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">💻 Direct Shell Terminal</div>
+            <div class="card-meta" id="termCwd">~</div>
+          </div>
+          <div style="display:flex;gap:6px;">
+            <input id="termCmd" style="flex:1;font-family:monospace;" placeholder="$ ls -la" />
+            <button class="pill-btn primary" id="btnTermRun">Run</button>
+            <button class="pill-btn danger" id="btnTermStop">Stop</button>
+          </div>
+          <div class="term-out" id="termOut">Ready. Commands run directly in host shell without LLM.</div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">🖥️ Host Telemetry</div>
+          </div>
+          <div class="kpi-grid" id="deviceGrid"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">⚙️ Service &amp; Security Controls</div>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;">
+            <button class="pill-btn" id="btnRotatePin">🔑 Rotate 6-Digit PIN</button>
+            <button class="pill-btn primary" id="btnRestartSvc">🔄 Restart UziClaw</button>
+            <button class="pill-btn danger" id="btnShutdownSvc">🛑 Shutdown UziClaw</button>
+          </div>
+          <div id="sysNote" style="font-size:12px;color:var(--muted);"></div>
+        </div>
+      </section>
+    </main>
+
+    <nav class="tabbar">
+      <button class="tab-btn active" data-tab="chat"><span class="tab-ico">💬</span>Chat</button>
+      <button class="tab-btn" data-tab="sessions"><span class="tab-ico">📊</span>Overview</button>
+      <button class="tab-btn" data-tab="mesh"><span class="tab-ico">🕸️</span>Mesh</button>
+      <button class="tab-btn" data-tab="schedules"><span class="tab-ico">⏰</span>Cron</button>
+      <button class="tab-btn" data-tab="system"><span class="tab-ico">💻</span>System</button>
+    </nav>
+  </div>
+
+  <script>
+    const TOKEN_KEY = 'uziclaw_token';
+    let token = localStorage.getItem(TOKEN_KEY) || '';
+    let ws = null;
+    let activeTurnId = null;
+    let currentConvId = null;
+    let activeMsgEl = null;
+
+    const $ = id => document.getElementById(id);
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function renderMd(raw) {
+      if (!raw) return '';
+      let blocks = [];
+      let s = String(raw).replace(/```([\w+-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
+        const i = blocks.length;
+        blocks.push('<pre><code>' + esc(code.trimEnd()) + '</code></pre>');
+        return '\x00B' + i + '\x00';
+      });
+      s = esc(s);
+      s = s.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+      s = s.replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
+      s = s.replace(/\*([^*\n]+)\*/g, '<i>$1</i>');
+      s = s.replace(/\n/g, '<br>');
+      blocks.forEach((b, i) => { s = s.replace('\x00B' + i + '\x00', b); });
+      return s;
+    }
+
+    async function api(path, opts = {}) {
+      const headers = Object.assign({}, opts.headers || {});
+      if (token) headers['X-UziClaw-Token'] = token;
+      if (opts.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
+      const resp = await fetch(path, { ...opts, headers });
+      if (resp.status === 401) {
+        showPinGate();
+        throw new Error('Unauthorized');
+      }
+      return resp.json();
+    }
+
+    function showPinGate() {
+      $('pinGate').classList.add('open');
+      $('pinInput').value = '';
+      $('pinInput').focus();
+    }
+
+    function hidePinGate() {
+      $('pinGate').classList.remove('open');
+      $('pinError').textContent = '';
+    }
+
+    async function tryPair() {
+      const pin = $('pinInput').value.trim();
+      if (pin.length !== 6) { $('pinError').textContent = 'Enter 6 digits'; return; }
+      try {
+        const res = await fetch('/api/pair', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pin })
+        }).then(r => r.json());
+        if (res.ok && res.token) {
+          token = res.token;
+          localStorage.setItem(TOKEN_KEY, token);
+          hidePinGate();
+          await bootApp();
+        } else {
+          $('pinError').textContent = res.error || 'Invalid PIN';
+        }
+      } catch (e) {
+        $('pinError').textContent = 'Connection error';
+      }
+    }
+
+    $('pinSubmit').onclick = tryPair;
+    $('pinInput').addEventListener('keydown', e => { if (e.key === 'Enter') tryPair(); });
+    $('lockBtn').onclick = () => { localStorage.removeItem(TOKEN_KEY); token = ''; if (ws) ws.close(); showPinGate(); };
+    $('refreshBtn').onclick = () => refreshAll();
+
+    // Tabs
+    document.querySelectorAll('.tab-btn').forEach(btn => {
+      btn.onclick = () => {
+        document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+        document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
+        btn.classList.add('active');
+        $('tab-' + btn.dataset.tab).classList.add('active');
+        if (btn.dataset.tab === 'mesh') loadMesh();
+        if (btn.dataset.tab === 'schedules') loadSchedules();
+        if (btn.dataset.tab === 'sessions' || btn.dataset.tab === 'system') loadOverview();
+      };
+    });
+
+    function connectWs() {
+      if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const q = token ? '?token=' + encodeURIComponent(token) : '';
+      ws = new WebSocket(`${proto}//${location.host}/api/ws${q}`);
+      ws.onopen = () => { $('connDot').className = 'dot ok'; };
+      ws.onclose = () => {
+        $('connDot').className = 'dot';
+        setTimeout(() => { if (!$('pinGate').classList.contains('open')) connectWs(); }, 2500);
+      };
+      ws.onmessage = ev => {
+        let m;
+        try { m = JSON.parse(ev.data); } catch { return; }
+        handleWsEvent(m);
+      };
+    }
+
+    function appendMsg(role, htmlBody, metaRight = '') {
+      const div = document.createElement('div');
+      div.className = 'msg ' + role;
+      div.innerHTML = `<div class="msg-meta"><span>${role === 'user' ? '👤 You' : '🤖 ' + esc($('selHarness').value || 'Agent')}</span><span class="meta-r">${esc(metaRight)}</span></div><div class="thought-box" style="display:none;"></div><div class="tool-pills"></div><div class="msg-body">${htmlBody}</div>`;
+      $('chatFeed').appendChild(div);
+      $('chatFeed').scrollTop = $('chatFeed').scrollHeight;
+      return div;
+    }
+
+    function handleWsEvent(m) {
+      if (m.turn_id !== activeTurnId || !activeMsgEl) return;
+      const thoughtEl = activeMsgEl.querySelector('.thought-box');
+      const pillsEl = activeMsgEl.querySelector('.tool-pills');
+      const bodyEl = activeMsgEl.querySelector('.msg-body');
+      const metaR = activeMsgEl.querySelector('.meta-r');
+
+      if (m.event === 'init') {
+        if (m.conversation_id) {
+          currentConvId = m.conversation_id;
+          $('convBadge').textContent = m.conversation_id.slice(0, 8);
+        }
+      } else if (m.event === 'thought') {
+        thoughtEl.style.display = 'block';
+        thoughtEl.textContent += m.text;
+        thoughtEl.scrollTop = thoughtEl.scrollHeight;
+      } else if (m.event === 'tool_start') {
+        const p = document.createElement('span');
+        p.className = 'tool-pill';
+        p.dataset.tool = m.name;
+        p.textContent = '⚙️ ' + (m.desc || m.name);
+        pillsEl.appendChild(p);
+      } else if (m.event === 'tool_done') {
+        const last = pillsEl.querySelector('.tool-pill:not(.done)');
+        if (last) {
+          last.classList.add('done');
+          last.textContent = last.textContent.replace('⚙️ ', '✅ ');
+        }
+      } else if (m.event === 'text_delta') {
+        activeMsgEl._rawText = (activeMsgEl._rawText || '') + m.text;
+        bodyEl.innerHTML = renderMd(activeMsgEl._rawText);
+      } else if (m.event === 'done') {
+        if (m.conversation_id) {
+          currentConvId = m.conversation_id;
+          $('convBadge').textContent = m.conversation_id.slice(0, 8);
+        }
+        if (m.status === 'ERROR') {
+          bodyEl.innerHTML = `<span style="color:var(--red);">❌ ${esc(m.error || 'Error')}</span>`;
+        } else {
+          const text = m.response || activeMsgEl._rawText || '(Empty response)';
+          bodyEl.innerHTML = renderMd(text);
+        }
+        let stats = [];
+        if (m.duration_secs) stats.push(m.duration_secs.toFixed(1) + 's');
+        if (m.usage && m.usage.total_tokens) stats.push(m.usage.total_tokens.toLocaleString() + ' tok');
+        metaR.textContent = stats.join(' · ') || m.status;
+        activeTurnId = null;
+        activeMsgEl = null;
+        $('btnStopTurn').style.display = 'none';
+        $('btnSend').disabled = false;
+        $('connDot').className = 'dot ok';
+      }
+      $('chatFeed').scrollTop = $('chatFeed').scrollHeight;
+    }
+
+    function sendChat() {
+      const prompt = $('chatInput').value.trim();
+      if (!prompt || activeTurnId) return;
+      if (!ws || ws.readyState !== 1) { connectWs(); return; }
+      $('chatInput').value = '';
+      appendMsg('user', renderMd(prompt), $('selHarness').value);
+      activeTurnId = 't_' + Date.now();
+      activeMsgEl = appendMsg('assistant', '<span style="color:var(--muted);">⏳ Thinking...</span>', 'running');
+      activeMsgEl._rawText = '';
+      $('btnStopTurn').style.display = 'inline-block';
+      $('btnSend').disabled = true;
+      $('connDot').className = 'dot busy';
+
+      ws.send(JSON.stringify({
+        action: 'chat',
+        turn_id: activeTurnId,
+        prompt,
+        harness: $('selHarness').value || null,
+        model: $('selModel').value || null,
+        effort: $('selEffort').value || null,
+        mode: $('selMode').value || null,
+        cwd: $('inpCwd').value.trim() || null,
+        conversation_id: currentConvId,
+      }));
+    }
+
+    $('btnSend').onclick = sendChat;
+    $('chatInput').addEventListener('keydown', e => {
+      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); }
+    });
+    $('btnStopTurn').onclick = () => {
+      if (ws && activeTurnId) ws.send(JSON.stringify({ action: 'interrupt', turn_id: activeTurnId }));
+    };
+    $('btnNewChat').onclick = () => {
+      currentConvId = null;
+      $('convBadge').textContent = 'New session';
+      $('chatFeed').innerHTML = '';
+      appendMsg('assistant', '✨ Fresh conversation started.', 'ready');
+    };
+
+    async function loadModelsForHarness(hid) {
+      const sel = $('selModel');
+      sel.innerHTML = '<option value="">Loading models...</option>';
+      try {
+        const res = await api('/api/models?harness=' + encodeURIComponent(hid));
+        sel.innerHTML = '<option value="">Model: Default</option>';
+        (res.models || []).forEach(m => {
+          const opt = document.createElement('option');
+          opt.value = m.id;
+          opt.textContent = m.display_name;
+          sel.appendChild(opt);
+        });
+      } catch {
+        sel.innerHTML = '<option value="">Model: Default</option>';
+      }
+    }
+
+    $('selHarness').onchange = () => {
+      currentConvId = null;
+      loadModelsForHarness($('selHarness').value);
+    };
+
+    async function loadOverview() {
+      const d = await api('/api/overview');
+      $('verBadge').textContent = 'v' + d.version;
+      $('nodeSub').textContent = `${d.node} · ${d.default_harness} · ${d.telegram_enabled ? 'TG On' : 'Web Only'}`;
+      if (!$('inpCwd').value) $('inpCwd').value = d.default_workspace || '';
+      $('termCwd').textContent = d.web_cwd || d.default_workspace || '~';
+
+      // Populate harness selector once
+      if ($('selHarness').options.length === 0) {
+        (d.harnesses || []).forEach(h => {
+          const opt = document.createElement('option');
+          opt.value = h.id;
+          opt.textContent = (h.available ? '🟢 ' : '⚪ ') + h.display_name;
+          if (h.id === d.default_harness) opt.selected = true;
+          $('selHarness').appendChild(opt);
+        });
+        loadModelsForHarness($('selHarness').value || d.default_harness);
+      }
+
+      // KPIs
+      $('kpiNode').textContent = d.node;
+      $('kpiHost').textContent = d.hostname;
+      const avail = (d.harnesses || []).filter(h => h.available).length;
+      $('kpiHarnesses').textContent = `${avail}/${(d.harnesses || []).length}`;
+      $('kpiDefaultHarness').textContent = 'Default: ' + d.default_harness;
+      $('kpiSessions').textContent = (d.sessions || []).length;
+      $('kpiTelegram').textContent = d.telegram_enabled ? 'Telegram Connected' : 'Telegram Off';
+      $('kpiMeshSched').textContent = `${d.mesh_peer_count} / ${d.active_schedule_count}`;
+
+      // Harness cards
+      $('harnessList').innerHTML = (d.harnesses || []).map(h => `
+        <div class="row-item">
+          <div class="row-main">
+            <div class="row-title">${esc(h.display_name)} <span class="badge ${h.available ? 'green' : ''}">${h.available ? 'Available' : 'Not Installed'}</span></div>
+            <div class="row-sub">ID: <code>${esc(h.id)}</code> · Binary: <code>${esc(h.bin_path)}</code> · Modes: ${esc((h.supported_modes||[]).join(', '))}</div>
+          </div>
+        </div>
+      `).join('');
+
+      // Sessions
+      const sessHtml = (d.sessions || []).map(s => `
+        <div class="row-item">
+          <div class="row-main">
+            <div class="row-title"><code>${esc(s.session_key)}</code> <span class="badge purple">${esc(s.harness)}</span> ${s.is_busy ? '<span class="badge amber">Running</span>' : ''}</div>
+            <div class="row-sub">Model: ${esc(s.model || 'default')} · Mode: ${esc(s.mode || 'default')} · CWD: ${esc(s.cwd)}</div>
+          </div>
+          ${s.is_busy ? `<button class="pill-btn danger" onclick="interruptSession(${s.chat_id}, ${s.thread_id ?? 'null'})">⏹ Stop</button>` : ''}
+        </div>
+      `).join('');
+      $('sessionsList').innerHTML = sessHtml || '<div class="card-meta">No persisted sessions yet.</div>';
+
+      // Device stats
+      if (d.device) {
+        const dev = d.device;
+        const bat = dev.battery && dev.battery.present
+          ? `${dev.battery.percent ?? '?'}% (${dev.battery.status})`
+          : 'AC / N/A';
+        $('deviceGrid').innerHTML = `
+          <div class="kpi-card"><div class="kpi-label">CPU</div><div class="kpi-val">${dev.cpu_percent != null ? dev.cpu_percent.toFixed(1) + '%' : '—'}</div><div class="kpi-sub">${esc(dev.os)}</div></div>
+          <div class="kpi-card"><div class="kpi-label">RAM</div><div class="kpi-val">${dev.ram_percent.toFixed(0)}%</div><div class="kpi-sub">${(dev.ram_used_mb/1024).toFixed(1)} / ${(dev.ram_total_mb/1024).toFixed(1)} GB</div></div>
+          <div class="kpi-card"><div class="kpi-label">Disk</div><div class="kpi-val">${dev.disk_percent.toFixed(0)}%</div><div class="kpi-sub">${dev.disk_used_gb.toFixed(1)} / ${dev.disk_total_gb.toFixed(1)} GB</div></div>
+          <div class="kpi-card"><div class="kpi-label">Battery</div><div class="kpi-val" style="font-size:17px;">${esc(bat)}</div><div class="kpi-sub">Uptime ${Math.floor(dev.uptime_seconds/3600)}h</div></div>
+        `;
+      }
+    }
+
+    window.interruptSession = async (chat_id, thread_id) => {
+      await api('/api/sessions/interrupt', { method: 'POST', body: JSON.stringify({ chat_id, thread_id }) });
+      loadOverview();
+    };
+
+    $('btnRefreshUsage').onclick = async () => {
+      const box = $('usageBox');
+      box.textContent = '⏳ Querying quota usage...';
+      try {
+        const hid = $('selHarness').value || 'agy';
+        const res = await api('/api/usage?harness=' + encodeURIComponent(hid));
+        if (res.data && res.data.groups) {
+          box.innerHTML = res.data.groups.map(g => {
+            const buckets = (g.buckets || []).map(b => {
+              const pct = Math.round((b.remaining_fraction ?? 1) * 100);
+              const col = pct > 50 ? 'var(--green)' : (pct > 20 ? 'var(--amber)' : 'var(--red)');
+              return `<div style="margin-top:6px;">
+                <div style="display:flex;justify-content:space-between;font-size:12px;">
+                  <span>${esc(b.name)}</span><b>${pct}%</b>
+                </div>
+                <div class="bar-track" style="margin-top:4px;"><div class="bar-fill" style="width:${pct}%;background:${col};"></div></div>
+                ${b.description ? `<div class="card-meta" style="margin-top:2px;">${esc(b.description)}</div>` : ''}
+              </div>`;
+            }).join('');
+            return `<div class="row-item" style="display:block;">
+              <div class="row-title">${esc(g.name)}</div>
+              <div class="row-sub">${esc(g.description || '')}</div>
+              ${buckets}
+            </div>`;
+          }).join('');
+        } else {
+          box.innerHTML = `<pre class="term-out" style="min-height:60px;">${esc(res.raw || 'No quota data available.')}</pre>`;
+        }
+      } catch (e) {
+        box.textContent = '❌ Failed to load quota.';
+      }
+    };
+
+    async function loadMesh() {
+      const d = await api('/api/mesh');
+      const sel = $('meshTargetPeer');
+      const prev = sel.value;
+      sel.innerHTML = '<option value="">Select peer...</option>';
+      if (!d.enabled) {
+        $('meshPeers').innerHTML = '<div class="card-meta">UziMesh is disabled in .env</div>';
+      } else if (!d.peers || d.peers.length === 0) {
+        $('meshPeers').innerHTML = '<div class="card-meta">No LAN peers discovered yet.</div>';
+      } else {
+        $('meshPeers').innerHTML = d.peers.map(p => {
+          const opt = document.createElement('option');
+          opt.value = p.name; opt.textContent = `${p.name} (${p.online ? 'online' : 'offline'})`;
+          if (p.name === prev) opt.selected = true;
+          sel.appendChild(opt);
+          return `<div class="row-item">
+            <div class="row-main">
+              <div class="row-title">${esc(p.name)} <span class="badge ${p.online ? 'green' : 'red'}">${p.online ? 'Online' : 'Offline'}</span></div>
+              <div class="row-sub">${esc(p.url)} · ${esc(p.os || '?')} · ${esc(p.desc || '')}</div>
+            </div>
+          </div>`;
+        }).join('');
+      }
+      $('meshJobs').innerHTML = (d.jobs || []).length ? d.jobs.map(j => `
+        <div class="row-item">
+          <div class="row-main">
+            <div class="row-title"><code>${esc(j.job_id)}</code> from <b>${esc(j.from_node)}</b> <span class="badge">${esc(j.status)}</span></div>
+            <div class="row-sub">${esc(j.prompt.slice(0, 120))}</div>
+          </div>
+          ${(j.status === 'running' || j.status === 'queued') ? `<button class="pill-btn danger" onclick="cancelMeshJob('${esc(j.job_id)}')">Cancel</button>` : ''}
+        </div>
+      `).join('') : '<div class="card-meta">No recent mesh jobs.</div>';
+    }
+    window.cancelMeshJob = async id => { await api(`/api/mesh/jobs/${id}/cancel`, { method: 'POST' }); loadMesh(); };
+    $('btnRefreshMesh').onclick = loadMesh;
+    $('btnMeshAsk').onclick = async () => {
+      const peer = $('meshTargetPeer').value;
+      const prompt = $('meshPrompt').value.trim();
+      if (!peer || !prompt) return;
+      const out = $('meshAskOut');
+      out.style.display = 'block';
+      out.textContent = `⏳ Sending to ${peer}...`;
+      try {
+        const res = await api('/api/mesh/ask', { method: 'POST', body: JSON.stringify({ peer, prompt }) });
+        out.textContent = res.ok ? (res.result.response || JSON.stringify(res.result, null, 2)) : ('❌ ' + res.error);
+      } catch (e) {
+        out.textContent = '❌ Request failed';
+      }
+    };
+
+    async function loadSchedules() {
+      const d = await api('/api/schedules');
+      $('schedulesList').innerHTML = (d.schedules || []).length ? d.schedules.map(s => `
+        <div class="row-item">
+          <div class="row-main">
+            <div class="row-title">#${s.id} <span class="badge ${s.status === 'active' ? 'green' : ''}">${esc(s.status)}</span> <code>${esc(s.expression)}</code></div>
+            <div class="row-sub">${esc(s.human_desc)} · Next: ${new Date(s.next_run * 1000).toLocaleString()}</div>
+          </div>
+          <div style="display:flex;gap:5px;">
+            <button class="pill-btn good" onclick="runSched(${s.id})">▶</button>
+            ${s.status === 'active' ? `<button class="pill-btn danger" onclick="cancelSched(${s.id})">✕</button>` : ''}
+          </div>
+        </div>
+      `).join('') : '<div class="card-meta">No schedules yet.</div>';
+    }
+    window.runSched = async id => { await api(`/api/schedules/${id}/run`, { method: 'POST' }); loadSchedules(); };
+    window.cancelSched = async id => { await api(`/api/schedules/${id}/cancel`, { method: 'POST' }); loadSchedules(); };
+    $('btnRefreshSched').onclick = loadSchedules;
+    $('btnAddSched').onclick = async () => {
+      const schedule_type = $('schedType').value;
+      const expression = $('schedExpr').value.trim();
+      const human_desc = $('schedDesc').value.trim();
+      const prompt = $('schedPrompt').value.trim();
+      if (!expression || !prompt) return;
+      await api('/api/schedules', {
+        method: 'POST',
+        body: JSON.stringify({ schedule_type, expression, human_desc, prompt })
+      });
+      $('schedExpr').value = ''; $('schedDesc').value = ''; $('schedPrompt').value = '';
+      loadSchedules();
+    };
+
+    async function runTerm() {
+      const cmd = $('termCmd').value.trim();
+      if (!cmd) return;
+      $('termCmd').value = '';
+      $('termOut').textContent = `$ ${cmd}\n⏳ Running...`;
+      const res = await api('/api/terminal/run', { method: 'POST', body: JSON.stringify({ command: cmd }) });
+      if (res.new_cwd) $('termCwd').textContent = res.new_cwd;
+      $('termOut').textContent = `$ ${cmd}\n${res.output || '(no output)'}\n\n[exit ${res.exit_code} · ${res.status}]`;
+    }
+    $('btnTermRun').onclick = runTerm;
+    $('termCmd').addEventListener('keydown', e => { if (e.key === 'Enter') runTerm(); });
+    $('btnTermStop').onclick = async () => { await api('/api/terminal/stop', { method: 'POST' }); };
+
+    $('btnRotatePin').onclick = async () => {
+      const res = await api('/api/auth/rotate', { method: 'POST' });
+      if (res.ok) {
+        $('sysNote').innerHTML = `New 6-digit PIN: <b><code>${esc(res.pin)}</code></b> (other devices logged out)`;
+        localStorage.removeItem(TOKEN_KEY); token = '';
+      }
+    };
+    $('btnRestartSvc').onclick = async () => {
+      if (!confirm('Restart UziClaw service?')) return;
+      await api('/api/system/restart', { method: 'POST' });
+      $('sysNote').textContent = '🔄 Restarting UziClaw...';
+    };
+    $('btnShutdownSvc').onclick = async () => {
+      if (!confirm('Stop UziClaw service completely?')) return;
+      await api('/api/system/shutdown', { method: 'POST' });
+      $('sysNote').textContent = '🛑 Shutting down UziClaw...';
+    };
+
+    async function refreshAll() {
+      try { await loadOverview(); } catch {}
+    }
+
+    async function bootApp() {
+      const st = await fetch('/api/auth/status' + (token ? '?token=' + encodeURIComponent(token) : '')).then(r => r.json());
+      if (st.require_pin && !st.authenticated) {
+        showPinGate();
+        return;
+      }
+      hidePinGate();
+      connectWs();
+      await loadOverview();
+    }
+
+    bootApp();
+  </script>
+</body>
+</html>

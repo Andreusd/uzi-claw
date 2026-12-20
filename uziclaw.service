@@ -1,15 +1,16 @@
 [Unit]
-Description=UziClaw Telegram Agent Bridge
-After=network-online.target
+Description=UziClaw Multi-Harness AI Bridge, UziMesh & Web UI (Rust)
+After=network-online.target graphical-session.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 WorkingDirectory=%h/Documents/Projects/UziClaw
-ExecStart=%h/Documents/Projects/UziClaw/.venv/bin/python3 %h/Documents/Projects/UziClaw/main.py
+ExecStart=%h/.local/bin/uziclaw serve
 Restart=always
 RestartSec=5s
-Environment=PYTHONUNBUFFERED=1
+Environment=RUST_LOG=info
+Environment=UZICLAW_HOME=%h/Documents/Projects/UziClaw
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=SSH_AUTH_SOCK=%t/gcr/ssh
 Environment=GIT_TERMINAL_PROMPT=0

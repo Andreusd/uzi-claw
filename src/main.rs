@@ -1,0 +1,472 @@
+mod config;
+mod db;
+mod formatters;
+mod harness;
+mod media;
+mod mesh;
+mod platform;
+mod scheduler;
+mod sessions;
+mod telegram;
+mod terminal_runner;
+mod tls;
+mod web;
+mod web_auth;
+
+use crate::config::Config;
+use crate::db::{ScheduleDb, SessionDb};
+use crate::harness::HarnessRegistry;
+use crate::media::cleanup_old_media;
+use crate::mesh::client::{ask_peer, cancel_peer_job, check_peer_health, load_known_peers};
+use crate::mesh::server::MeshService;
+use crate::platform::sleep_inhibitor::SleepInhibitor;
+use crate::scheduler::{SchedulerService, compute_next_run, format_timestamp};
+use crate::sessions::SessionManager;
+use crate::telegram::api::TelegramClient;
+use crate::telegram::auth::TelegramAuth;
+use crate::telegram::commands::BotContext;
+use crate::web::{WebContext, start_web_server};
+use crate::web_auth::WebAuthManager;
+use anyhow::{Result, bail};
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::time::Duration;
+use tracing::{error, info, warn};
+
+#[derive(Parser)]
+#[command(
+    name = "uziclaw",
+    version,
+    about = "UziClaw — Multi-harness AI agent bridge for Telegram, UziMesh LAN, and Uzi HTTPS Web UI"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Start the UziClaw daemon (Telegram bot + HTTPS Web UI + UziMesh + Scheduler + Tray)
+    Serve,
+    /// Print the current 6-digit Web UI PIN
+    Pin,
+    /// Rotate the 6-digit Web UI PIN and revoke all paired devices
+    RotatePin,
+    /// List available AI CLI harnesses and detection status
+    Harnesses,
+    /// Send a file/photo/audio/video to a Telegram chat or topic
+    Media {
+        #[command(subcommand)]
+        action: MediaAction,
+    },
+    /// Manage scheduled tasks directly via CLI
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleAction,
+    },
+    /// UziMesh LAN agent-to-agent CLI commands
+    Mesh {
+        #[command(subcommand)]
+        action: MeshAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum MediaAction {
+    /// Send a file or media to Telegram
+    Send {
+        #[arg(long)]
+        chat_id: i64,
+        #[arg(long)]
+        thread_id: Option<i64>,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        caption: Option<String>,
+        #[arg(long, default_value = "auto")]
+        r#type: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ScheduleAction {
+    /// Register a new scheduled task
+    Add {
+        #[arg(long)]
+        chat_id: i64,
+        #[arg(long)]
+        thread_id: Option<i64>,
+        #[arg(long, default_value = "once")]
+        r#type: String,
+        #[arg(long)]
+        expr: String,
+        #[arg(long)]
+        desc: String,
+        #[arg(long)]
+        prompt: String,
+        #[arg(long)]
+        cwd: Option<String>,
+    },
+    /// List scheduled tasks
+    List {
+        #[arg(long)]
+        chat_id: Option<i64>,
+    },
+    /// Cancel a scheduled task by ID
+    Cancel { id: i64 },
+}
+
+#[derive(Subcommand)]
+enum MeshAction {
+    /// List discovered/static LAN peers and probe health
+    Peers,
+    /// Delegate a prompt/task to a remote UziMesh peer
+    Ask {
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        prompt: String,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        conversation_id: Option<String>,
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+    },
+    /// Cancel a running remote job on a peer
+    Cancel {
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        job_id: String,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,hyper=warn,reqwest=warn"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .init();
+
+    let cli = Cli::parse();
+    let cfg = Config::load();
+
+    match cli.command.unwrap_or(Commands::Serve) {
+        Commands::Serve => run_daemon(cfg).await,
+        Commands::Pin => {
+            let auth = WebAuthManager::load_or_create()?;
+            println!("{}", auth.pin());
+            Ok(())
+        }
+        Commands::RotatePin => {
+            let auth = WebAuthManager::load_or_create()?;
+            let new_pin = auth.rotate()?;
+            println!("Rotated Web UI PIN: {new_pin}");
+            Ok(())
+        }
+        Commands::Harnesses => {
+            let sleep = SleepInhibitor::new(false);
+            let reg = HarnessRegistry::from_config(&cfg, sleep);
+            for h in reg.list_infos() {
+                let mark = if h.available { "OK" } else { "MISSING" };
+                let def = if h.id == reg.default_id() { " (default)" } else { "" };
+                println!("[{mark}] {:8} {} — {}{def}", h.id, h.display_name, h.bin_path);
+            }
+            Ok(())
+        }
+        Commands::Media { action } => match action {
+            MediaAction::Send {
+                chat_id,
+                thread_id,
+                file,
+                caption,
+                r#type,
+            } => {
+                if cfg.telegram_token.is_empty() {
+                    bail!("TELEGRAM_TOKEN is not configured");
+                }
+                let tg = TelegramClient::new(cfg.telegram_token.clone());
+                let sent = tg
+                    .send_media_file(chat_id, &file, caption.as_deref(), thread_id, &r#type)
+                    .await?;
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "ok",
+                        "message_id": sent.message_id,
+                        "chat_id": chat_id,
+                        "file": file.display().to_string(),
+                    })
+                );
+                Ok(())
+            }
+        },
+        Commands::Schedule { action } => {
+            let db = ScheduleDb::open(&cfg.schedules_db_path)?;
+            match action {
+                ScheduleAction::Add {
+                    chat_id,
+                    thread_id,
+                    r#type,
+                    expr,
+                    desc,
+                    prompt,
+                    cwd,
+                } => {
+                    let Some(next_run) = compute_next_run(&r#type, &expr, None) else {
+                        bail!("Invalid schedule type '{type}' or expression '{expr}'");
+                    };
+                    let rec = db.add_schedule(
+                        chat_id,
+                        &prompt,
+                        &r#type,
+                        &expr,
+                        &desc,
+                        next_run,
+                        cwd.as_deref(),
+                        thread_id,
+                    )?;
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "ok",
+                            "id": rec.id,
+                            "next_run": format_timestamp(Some(rec.next_run)),
+                            "topic_id": rec.forum_topic_id,
+                        })
+                    );
+                    Ok(())
+                }
+                ScheduleAction::List { chat_id } => {
+                    let items = db.list_schedules(chat_id, false)?;
+                    for it in items {
+                        let dot = if it.status == "active" { "🟢" } else { "⚪" };
+                        println!(
+                            "{dot} #{} [{}] {} (expr: {}, next: {})",
+                            it.id,
+                            it.schedule_type.to_uppercase(),
+                            it.human_desc,
+                            it.expression,
+                            format_timestamp(Some(it.next_run))
+                        );
+                    }
+                    Ok(())
+                }
+                ScheduleAction::Cancel { id } => {
+                    let ok = db.cancel_schedule(id)?;
+                    println!("{}", serde_json::json!({"cancelled": ok, "id": id}));
+                    Ok(())
+                }
+            }
+        }
+        Commands::Mesh { action } => match action {
+            MeshAction::Peers => {
+                let peers = load_known_peers(&cfg);
+                if peers.is_empty() {
+                    println!("No UziMesh peers found.");
+                    return Ok(());
+                }
+                let mut names: Vec<String> = peers.keys().cloned().collect();
+                names.sort();
+                for name in names {
+                    let p = &peers[&name];
+                    let (ok, _) = check_peer_health(&cfg, p).await;
+                    let dot = if ok { "🟢" } else { "🔴" };
+                    println!("{dot} {} ({}) [{}] {}", p.name, p.url, p.os, p.desc);
+                }
+                Ok(())
+            }
+            MeshAction::Ask {
+                to,
+                prompt,
+                cwd,
+                conversation_id,
+                timeout,
+            } => {
+                let res = ask_peer(
+                    &cfg,
+                    &to,
+                    &prompt,
+                    cwd.as_deref(),
+                    conversation_id.as_deref(),
+                    timeout,
+                )
+                .await?;
+                if let Some(resp) = res.get("response").and_then(|v| v.as_str()) {
+                    println!("{resp}");
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                Ok(())
+            }
+            MeshAction::Cancel { to, job_id } => {
+                let res = cancel_peer_job(&cfg, &to, &job_id).await?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+                Ok(())
+            }
+        },
+    }
+}
+
+async fn run_daemon(cfg: Config) -> Result<()> {
+    info!(
+        "Starting UziClaw v{} (node={}, default_harness={})",
+        env!("CARGO_PKG_VERSION"),
+        cfg.mesh_node_name,
+        cfg.default_harness
+    );
+
+    cleanup_old_media(&cfg.media_dir, 24);
+
+    let sleep = SleepInhibitor::new(cfg.prevent_sleep_while_busy);
+    let session_db = SessionDb::open(&cfg.sessions_db_path)?;
+    let schedule_db = ScheduleDb::open(&cfg.schedules_db_path)?;
+    let harnesses = Arc::new(HarnessRegistry::from_config(&cfg, Arc::clone(&sleep)));
+    let sessions = Arc::new(SessionManager::new(session_db, cfg.clone(), Arc::clone(&sleep)));
+    let web_auth = Arc::new(WebAuthManager::load_or_create()?);
+
+    let tg_opt = if cfg.telegram_token.is_empty() {
+        None
+    } else {
+        Some(Arc::new(TelegramClient::new(cfg.telegram_token.clone())))
+    };
+
+    let scheduler = SchedulerService::new(
+        schedule_db,
+        cfg.clone(),
+        Arc::clone(&harnesses),
+        Arc::clone(&sessions),
+        tg_opt.clone(),
+    );
+    scheduler.start_background();
+
+    let mesh = MeshService::new(
+        cfg.clone(),
+        Arc::clone(&harnesses),
+        Arc::clone(&sessions),
+        tg_opt.clone(),
+    );
+    mesh.start().await;
+
+    let web_ctx = WebContext::new(
+        cfg.clone(),
+        Arc::clone(&web_auth),
+        Arc::clone(&harnesses),
+        Arc::clone(&sessions),
+        Arc::clone(&scheduler),
+        Arc::clone(&mesh),
+        Arc::clone(&sleep),
+    );
+    if let Err(e) = start_web_server(Arc::clone(&web_ctx)).await {
+        error!("Failed to start Web UI server: {e}");
+    } else if cfg.web_enabled {
+        info!("Web UI URL: {} | 6-digit PIN: {}", web_ctx.url(), web_auth.pin());
+    }
+
+    // Native system tray
+    if cfg.enable_tray_icon {
+        let web_url = web_ctx.url();
+        let web_pin = web_auth.pin();
+        #[cfg(target_os = "linux")]
+        let tray_res = crate::platform::tray_linux::start_tray(
+            cfg.mesh_node_name.clone(),
+            cfg.icons_dir.clone(),
+            web_url.clone(),
+            web_pin.clone(),
+        )
+        .await;
+        #[cfg(target_os = "windows")]
+        let tray_res = crate::platform::tray_windows::start_tray(
+            cfg.mesh_node_name.clone(),
+            cfg.icons_dir.clone(),
+            web_url.clone(),
+            web_pin.clone(),
+        )
+        .await;
+
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        match tray_res {
+            Ok((tray_handle, mut tray_rx)) => {
+                let auth_tray = Arc::clone(&web_auth);
+                let handle_cmd = tray_handle.clone();
+                let url_cmd = web_url.clone();
+                tokio::spawn(async move {
+                    while let Some(cmd) = tray_rx.recv().await {
+                        #[cfg(target_os = "linux")]
+                        use crate::platform::tray_linux::TrayCommand;
+                        #[cfg(target_os = "windows")]
+                        use crate::platform::tray_windows::TrayCommand;
+                        match cmd {
+                            TrayCommand::ResetPin => {
+                                if let Ok(new_pin) = auth_tray.rotate() {
+                                    handle_cmd.set_web_info(url_cmd.clone(), new_pin);
+                                }
+                            }
+                            TrayCommand::Quit => break,
+                        }
+                    }
+                });
+
+                let sess_tray = Arc::clone(&sessions);
+                tokio::spawn(async move {
+                    #[cfg(target_os = "linux")]
+                    use crate::platform::tray_linux::TrayStatus;
+                    #[cfg(target_os = "windows")]
+                    use crate::platform::tray_windows::TrayStatus;
+                    let mut last_busy = false;
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        let busy = sess_tray.any_busy().await;
+                        if busy != last_busy {
+                            last_busy = busy;
+                            tray_handle.set_status(if busy {
+                                TrayStatus::Busy
+                            } else {
+                                TrayStatus::Idle
+                            });
+                        }
+                    }
+                });
+            }
+            Err(e) => warn!("System tray unavailable (headless mode): {e}"),
+        }
+    }
+
+    // Start Telegram bot polling
+    if let Some(tg) = tg_opt {
+        let tg_auth = Arc::new(TelegramAuth::new(cfg.authorized_users_file.clone()));
+        let bot_ctx = BotContext {
+            cfg: cfg.clone(),
+            tg,
+            harnesses,
+            sessions,
+            scheduler,
+            mesh,
+        };
+        tokio::spawn(async move {
+            telegram::run_telegram_polling(bot_ctx, tg_auth).await;
+        });
+    }
+
+    // Wait for Ctrl+C / SIGTERM
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate())?;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => info!("Received SIGINT, shutting down UziClaw..."),
+            _ = sigterm.recv() => info!("Received SIGTERM, shutting down UziClaw..."),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+        info!("Received Ctrl+C, shutting down UziClaw...");
+    }
+
+    Ok(())
+}
