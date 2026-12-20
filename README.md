@@ -30,9 +30,18 @@ Single-binary **Rust** bridge connecting **Telegram**, **UziMesh (LAN agent-to-a
   - `uziclaw mesh peers|ask|cancel` — Query and delegate tasks across UziMesh LAN peers
 - **Native System Tray & OS Sleep Inhibitor**:
   - Linux: Native D-Bus `StatusNotifierItem` + `com.canonical.dbusmenu` (`zbus`, zero GTK) + `systemd-inhibit`.
-  - Windows: Native tray + `SetThreadExecutionState` + `AGY_CLI_DISABLE_AUTO_UPDATE=true`.
+  - Windows: Native `Shell_NotifyIconW` tray (crab icons, Web UI, click-to-copy/rotate PIN, logs, autostart, restart/shutdown) + silent `uziclaww.exe` launcher + `SetThreadExecutionState` + `AGY_CLI_DISABLE_AUTO_UPDATE=true`.
 
 ---
+
+## Build & Install (Windows)
+
+```powershell
+cd C:\Users\andre\Andreusd\Projetos\Uzi-Claw\uzi-claw
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Autostart -AddFirewallRule -StartNow
+```
+
+Installs `uziclaw.exe` (CLI + daemon) and `uziclaww.exe` (silent zero-console background launcher) to `%LOCALAPPDATA%\UziClaw`, registers `HKCU\...\Run\UziClaw`, and adds LAN firewall rules for TCP `:8005` (Web UI) and UziMesh (`TCP :8765` / `UDP :8766`) on `192.168.0.0/24`.
 
 ## Build & Install (Linux)
 

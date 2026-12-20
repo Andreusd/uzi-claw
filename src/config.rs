@@ -90,6 +90,11 @@ impl Config {
         Self::home_dir().join(".config").join("uziclaw")
     }
 
+    #[allow(dead_code)]
+    pub fn log_file_path() -> PathBuf {
+        Self::default_config_dir().join("uziclaw.log")
+    }
+
     pub fn detect_project_root() -> PathBuf {
         if let Ok(explicit) = env::var("UZICLAW_HOME") {
             let p = PathBuf::from(explicit.trim());
@@ -147,7 +152,7 @@ impl Config {
 
         let agy_bin_path = resolve_binary(
             "AGY_BIN_PATH",
-            if cfg!(windows) { "agy.exe" } else { "agy" },
+            "agy",
             &[
                 home.join(".local/bin/agy"),
                 home.join("AppData/Local/agy/bin/agy.exe"),
@@ -157,13 +162,23 @@ impl Config {
         );
         let claude_bin_path = resolve_binary(
             "CLAUDE_BIN_PATH",
-            if cfg!(windows) { "claude.exe" } else { "claude" },
-            &[home.join(".local/bin/claude"), home.join(".claude/local/claude")],
+            "claude",
+            &[
+                home.join(".local/bin/claude"),
+                home.join(".local/bin/claude.exe"),
+                home.join(".claude/local/claude"),
+                home.join(".claude/local/claude.exe"),
+                home.join("AppData/Roaming/npm/claude.cmd"),
+            ],
         );
         let codex_bin_path = resolve_binary(
             "CODEX_BIN_PATH",
-            if cfg!(windows) { "codex.exe" } else { "codex" },
-            &[home.join(".local/bin/codex")],
+            "codex",
+            &[
+                home.join(".local/bin/codex"),
+                home.join(".local/bin/codex.exe"),
+                home.join("AppData/Roaming/npm/codex.cmd"),
+            ],
         );
 
         let default_workspace =

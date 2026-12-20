@@ -691,6 +691,28 @@ impl AgentHarness for AgyHarness {
                 }
             }
         }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const ERROR_SHARING_VIOLATION: i32 = 32;
+            const ERROR_LOCK_VIOLATION: i32 = 33;
+            match fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&lock_path)
+            {
+                Ok(_) => return false,
+                Err(e) => {
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(ERROR_SHARING_VIOLATION) | Some(ERROR_LOCK_VIOLATION)
+                    ) {
+                        return true;
+                    }
+                }
+            }
+        }
         false
     }
 }
@@ -740,5 +762,30 @@ mod tests {
         assert_eq!(models[0].id, "gemini-4-neon-high");
         assert_eq!(models[1].id, "gemini-helium-xhigh");
         assert_eq!(models[2].display_name, "Claude Opus 5.5 (High)");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn detects_windows_presence_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("conv-123.lock");
+        fs::write(&lock_path, b"").unwrap();
+
+        let h = AgyHarness {
+            bin_path: "agy".to_string(),
+            history_file: dir.path().join("history.jsonl"),
+            presence_dir: dir.path().to_path_buf(),
+            brain_dir: dir.path().join("brain"),
+            sleep: SleepInhibitor::new(false),
+        };
+
+        assert!(!h.is_conversation_running("conv-123"));
+
+        let _held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(h.is_conversation_running("conv-123"));
     }
 }

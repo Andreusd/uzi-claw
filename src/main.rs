@@ -143,16 +143,100 @@ enum MeshAction {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+#[cfg(target_os = "windows")]
+struct FileAndStderrWriter {
+    file: Arc<std::sync::Mutex<std::fs::File>>,
+}
+
+#[cfg(target_os = "windows")]
+struct FileAndStderrGuard {
+    file: Arc<std::sync::Mutex<std::fs::File>>,
+}
+
+#[cfg(target_os = "windows")]
+impl std::io::Write for FileAndStderrGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Ok(mut f) = self.file.lock() {
+            let _ = std::io::Write::write_all(&mut *f, buf);
+        }
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Ok(mut f) = self.file.lock() {
+            let _ = std::io::Write::flush(&mut *f);
+        }
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for FileAndStderrWriter {
+    type Writer = FileAndStderrGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        FileAndStderrGuard {
+            file: Arc::clone(&self.file),
+        }
+    }
+}
+
+fn init_logging(to_file: bool) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,hyper=warn,reqwest=warn"));
+
+    #[cfg(target_os = "windows")]
+    if to_file {
+        let log_path = Config::log_file_path();
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        // Truncate log file on fresh startup if it exceeds 5 MB
+        let should_trunc = std::fs::metadata(&log_path)
+            .map(|m| m.len() > 5 * 1024 * 1024)
+            .unwrap_or(false);
+        let open_res = if should_trunc {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&log_path)
+        } else {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+        };
+        if let Ok(file) = open_res {
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_target(false)
+                .with_ansi(false)
+                .with_writer(FileAndStderrWriter {
+                    file: Arc::new(std::sync::Mutex::new(file)),
+                })
+                .init();
+            return;
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    let _ = to_file;
+
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
         .init();
+}
 
+#[tokio::main]
+async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let is_serve = matches!(cli.command, None | Some(Commands::Serve));
+    init_logging(is_serve);
+
     let cfg = Config::load();
 
     match cli.command.unwrap_or(Commands::Serve) {

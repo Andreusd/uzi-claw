@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,7 +136,7 @@ fn detect_os_pretty() -> String {
     }
     #[cfg(target_os = "windows")]
     {
-        "Windows".to_string()
+        detect_windows_os_pretty().unwrap_or_else(|| "Windows".to_string())
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
@@ -205,7 +207,39 @@ fn read_cpu_usage_quick() -> Option<f64> {
         }
         Some(((dt.saturating_sub(di)) as f64 / dt as f64) * 100.0)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::GetSystemTimes;
+
+        fn ft_to_u64(ft: FILETIME) -> u64 {
+            ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+        }
+
+        let sample = || -> Option<(u64, u64)> {
+            let mut idle: FILETIME = unsafe { std::mem::zeroed() };
+            let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
+            let mut user: FILETIME = unsafe { std::mem::zeroed() };
+            if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
+                return None;
+            }
+            let idle_t = ft_to_u64(idle);
+            // Note: on Windows, kernel time includes idle time.
+            let total_t = ft_to_u64(kernel).saturating_add(ft_to_u64(user));
+            Some((idle_t, total_t))
+        };
+
+        let (i1, t1) = sample()?;
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let (i2, t2) = sample()?;
+        let dt = t2.saturating_sub(t1);
+        let di = i2.saturating_sub(i1);
+        if dt == 0 {
+            return Some(0.0);
+        }
+        Some((((dt.saturating_sub(di)) as f64 / dt as f64) * 100.0).clamp(0.0, 100.0))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         None
     }
@@ -275,7 +309,41 @@ fn read_disk_stats() -> (f64, f64, f64) {
         }
         (0.0, 0.0, 0.0)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+        let root = if drive.ends_with('\\') {
+            drive
+        } else {
+            format!("{drive}\\")
+        };
+        let root_w: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut free_avail: u64 = 0;
+        let mut total_bytes: u64 = 0;
+        let mut total_free: u64 = 0;
+
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                root_w.as_ptr(),
+                &mut free_avail,
+                &mut total_bytes,
+                &mut total_free,
+            )
+        };
+        if ok != 0 && total_bytes > 0 {
+            let used_bytes = total_bytes.saturating_sub(total_free);
+            let gb = 1024.0 * 1024.0 * 1024.0;
+            return (
+                total_bytes as f64 / gb,
+                used_bytes as f64 / gb,
+                (used_bytes as f64 / total_bytes as f64) * 100.0,
+            );
+        }
+        (0.0, 0.0, 0.0)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         (0.0, 0.0, 0.0)
     }
@@ -350,5 +418,91 @@ fn read_battery_stats() -> Option<BatteryStats> {
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn detect_windows_os_pretty() -> Option<String> {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+
+    fn read_reg_sz(hkey: HKEY, name: &str) -> Option<String> {
+        let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut reg_type: u32 = 0;
+        let mut byte_len: u32 = 0;
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                ptr::null(),
+                &mut reg_type,
+                ptr::null_mut(),
+                &mut byte_len,
+            )
+        };
+        if rc != ERROR_SUCCESS || reg_type != REG_SZ || byte_len < 2 {
+            return None;
+        }
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                ptr::null(),
+                &mut reg_type,
+                buf.as_mut_ptr() as *mut u8,
+                &mut byte_len,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    }
+
+    let subkey: Vec<u16> = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut hkey: HKEY = ptr::null_mut();
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) }
+        != ERROR_SUCCESS
+    {
+        return None;
+    }
+
+    let mut product = read_reg_sz(hkey, "ProductName");
+    let build = read_reg_sz(hkey, "CurrentBuild").and_then(|s| s.parse::<u32>().ok());
+    unsafe {
+        RegCloseKey(hkey);
+    }
+
+    if let (Some(prod), Some(b)) = (product.as_mut(), build) {
+        if b >= 22000 && prod.contains("Windows 10") {
+            *prod = prod.replace("Windows 10", "Windows 11");
+        }
+    }
+    product
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collects_platform_device_stats() {
+        let stats = collect_device_stats();
+        assert!(!stats.hostname.is_empty());
+        assert!(!stats.os.is_empty());
+        assert!(stats.ram_total_mb > 0);
+        assert!(stats.disk_total_gb > 0.0);
+        assert!(stats.cpu_percent.is_some());
+        let cpu = stats.cpu_percent.unwrap();
+        assert!((0.0..=100.0).contains(&cpu));
     }
 }
