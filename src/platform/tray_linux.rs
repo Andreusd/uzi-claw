@@ -27,6 +27,7 @@ const ID_DIR: i32 = 13;
 const ID_AUTOPILOT: i32 = 14;
 const ID_HARNESS: i32 = 15;
 const ID_SEP_TOP: i32 = 20;
+const ID_TOGGLE_WEB: i32 = 29;
 const ID_OPEN_WEB: i32 = 30;
 const ID_PIN: i32 = 31;
 const ID_RESET_PIN: i32 = 32;
@@ -62,6 +63,7 @@ impl TrayStatus {
 pub enum TrayCommand {
     InterruptTask,
     ResetSession,
+    ToggleWeb,
     ResetPin,
     Quit,
 }
@@ -70,7 +72,7 @@ enum TrayUpdate {
     Activity(TrayActivity),
     #[allow(dead_code)]
     Status(TrayStatus),
-    WebInfo { url: String, pin: String },
+    WebState { enabled: bool, url: String, pin: String },
     Refresh,
 }
 
@@ -87,6 +89,7 @@ struct SharedTrayState {
     status: TrayStatus,
     activity: TrayActivity,
     node_name: String,
+    web_enabled: bool,
     url: String,
     pin: String,
     env_path: PathBuf,
@@ -112,6 +115,7 @@ impl SharedTrayState {
         self.menu_items = build_menu_specs(
             self.status,
             &self.activity,
+            self.web_enabled,
             &self.url,
             &self.pin,
             self.autostart,
@@ -163,6 +167,7 @@ fn push_sep(items: &mut Vec<MenuItemSpec>, id: i32) {
 fn build_menu_specs(
     status: TrayStatus,
     activity: &TrayActivity,
+    web_enabled: bool,
     url: &str,
     pin: &str,
     autostart: bool,
@@ -273,27 +278,36 @@ fn build_menu_specs(
     // 4. Web UI & Pairing section
     push_item(
         &mut items,
-        ID_OPEN_WEB,
-        "🌐 Open UziClaw Web".to_string(),
-        !url.is_empty(),
-        None,
+        ID_TOGGLE_WEB,
+        "🌐 Web Interface".to_string(),
+        true,
+        Some(web_enabled),
     );
-    if !pin.is_empty() {
+    if web_enabled {
         push_item(
             &mut items,
-            ID_PIN,
-            format!("🔑 Pairing PIN: {pin} (Copy)"),
+            ID_OPEN_WEB,
+            "↗️ Open UziClaw Web".to_string(),
+            !url.is_empty(),
+            None,
+        );
+        if !pin.is_empty() {
+            push_item(
+                &mut items,
+                ID_PIN,
+                format!("🔑 Pairing PIN: {pin} (Copy)"),
+                true,
+                None,
+            );
+        }
+        push_item(
+            &mut items,
+            ID_RESET_PIN,
+            "♻️ Reset Pairing PIN".to_string(),
             true,
             None,
         );
     }
-    push_item(
-        &mut items,
-        ID_RESET_PIN,
-        "♻️ Reset Pairing PIN".to_string(),
-        true,
-        None,
-    );
 
     push_sep(&mut items, ID_SEP_ACTIONS);
 
@@ -511,8 +525,11 @@ impl StatusNotifierItem {
     }
 
     fn activate(&self, _x: i32, _y: i32) {
-        let url = self.shared.lock().unwrap().url.clone();
-        if !url.is_empty() {
+        let (web_enabled, url) = {
+            let g = self.shared.lock().unwrap();
+            (g.web_enabled, g.url.clone())
+        };
+        if web_enabled && !url.is_empty() {
             let _ = Command::new("xdg-open").arg(&url).spawn();
         } else {
             open_terminal_logs();
@@ -643,6 +660,10 @@ impl DBusMenu {
             )
         };
         match id {
+            ID_TOGGLE_WEB => {
+                info!("Tray clicked: Toggle Web Interface");
+                let _ = cmd_tx.send(TrayCommand::ToggleWeb);
+            }
             ID_OPEN_WEB => {
                 if !url.is_empty() {
                     let _ = Command::new("xdg-open").arg(&url).spawn();
@@ -737,8 +758,10 @@ impl TrayHandle {
         let _ = self.update_tx.send(TrayUpdate::Status(status));
     }
 
-    pub fn set_web_info(&self, url: String, pin: String) {
-        let _ = self.update_tx.send(TrayUpdate::WebInfo { url, pin });
+    pub fn set_web_state(&self, enabled: bool, url: String, pin: String) {
+        let _ = self
+            .update_tx
+            .send(TrayUpdate::WebState { enabled, url, pin });
     }
 }
 
@@ -778,6 +801,7 @@ pub async fn start_tray(
     node_name: String,
     icons_dir: PathBuf,
     env_path: PathBuf,
+    web_enabled: bool,
     url: String,
     pin: String,
     initial_activity: TrayActivity,
@@ -791,12 +815,20 @@ pub async fn start_tray(
         TrayStatus::Idle
     };
     let autostart = is_autostart_enabled();
-    let initial_items = build_menu_specs(initial_status, &initial_activity, &url, &pin, autostart);
+    let initial_items = build_menu_specs(
+        initial_status,
+        &initial_activity,
+        web_enabled,
+        &url,
+        &pin,
+        autostart,
+    );
 
     let shared = Arc::new(Mutex::new(SharedTrayState {
         status: initial_status,
         activity: initial_activity,
         node_name,
+        web_enabled,
         url,
         pin,
         env_path,
@@ -848,7 +880,8 @@ pub async fn start_tray(
                     TrayUpdate::Status(s) => {
                         g.status = s;
                     }
-                    TrayUpdate::WebInfo { url, pin } => {
+                    TrayUpdate::WebState { enabled, url, pin } => {
+                        g.web_enabled = enabled;
                         g.url = url;
                         g.pin = pin;
                     }
@@ -902,6 +935,7 @@ mod tests {
         let items = build_menu_specs(
             TrayStatus::Idle,
             &act,
+            true,
             "https://192.168.0.30:8005",
             "821957",
             true,
@@ -920,7 +954,8 @@ mod tests {
         assert!(items.iter().any(|i| i.id == ID_DIR && i.label.contains("📁 Dir: UziClaw")));
         assert!(items.iter().any(|i| i.id == ID_AUTOPILOT && i.label.contains("🤖 Autopilot: Enabled")));
         assert!(items.iter().any(|i| i.id == ID_HARNESS && i.label.contains("🧠 Harness: agy")));
-        assert!(items.iter().any(|i| i.id == ID_OPEN_WEB && i.label == "🌐 Open UziClaw Web"));
+        assert!(items.iter().any(|i| i.id == ID_TOGGLE_WEB && i.label == "🌐 Web Interface" && i.toggle_checked == Some(true)));
+        assert!(items.iter().any(|i| i.id == ID_OPEN_WEB && i.label == "↗️ Open UziClaw Web"));
         assert!(items.iter().any(|i| i.id == ID_PIN && i.label == "🔑 Pairing PIN: 821957 (Copy)" && i.enabled));
         assert!(items.iter().any(|i| i.id == ID_RESET_PIN && i.label == "♻️ Reset Pairing PIN"));
         assert!(!items.iter().any(|i| i.id == ID_INTERRUPT));
@@ -930,6 +965,20 @@ mod tests {
         assert!(items.iter().any(|i| i.id == ID_AUTOSTART && i.label == "🚀 Start with Linux" && i.toggle_checked == Some(true)));
         assert!(items.iter().any(|i| i.id == ID_RESTART && i.label == "🔄 Restart Service"));
         assert!(items.iter().any(|i| i.id == ID_STOP && i.label == "⏹️ Stop Service"));
+
+        // When Web Interface is OFF, Open/PIN/Reset items are hidden
+        let items_off = build_menu_specs(
+            TrayStatus::Idle,
+            &act,
+            false,
+            "https://192.168.0.30:8005",
+            "821957",
+            true,
+        );
+        assert!(items_off.iter().any(|i| i.id == ID_TOGGLE_WEB && i.toggle_checked == Some(false)));
+        assert!(!items_off.iter().any(|i| i.id == ID_OPEN_WEB));
+        assert!(!items_off.iter().any(|i| i.id == ID_PIN));
+        assert!(!items_off.iter().any(|i| i.id == ID_RESET_PIN));
     }
 
     #[test]
@@ -945,6 +994,7 @@ mod tests {
         let items = build_menu_specs(
             TrayStatus::Busy,
             &act,
+            true,
             "https://192.168.0.30:8005",
             "821957",
             false,

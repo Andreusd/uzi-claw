@@ -55,6 +55,7 @@ const CF_UNICODETEXT: u32 = 13;
 // Menu item IDs
 const ID_HEADER: u32 = 1001;
 const ID_STATUS: u32 = 1002;
+const ID_TOGGLE_WEB: u32 = 1009;
 const ID_OPEN_WEB: u32 = 1010;
 const ID_PIN_DISPLAY: u32 = 1011;
 const ID_RESET_PIN: u32 = 1012;
@@ -91,13 +92,14 @@ impl TrayStatus {
 
 #[derive(Debug, Clone, Copy)]
 pub enum TrayCommand {
+    ToggleWeb,
     ResetPin,
     Quit,
 }
 
 enum TrayUpdate {
     Status(TrayStatus),
-    WebInfo { url: String, pin: String },
+    WebState { enabled: bool, url: String, pin: String },
     #[allow(dead_code)]
     Shutdown,
 }
@@ -108,6 +110,8 @@ enum MenuIconKey {
     StatusIdle,
     StatusBusy,
     StatusError,
+    WebOn,
+    WebOff,
     OpenWeb,
     Pin,
     ResetPin,
@@ -203,6 +207,7 @@ impl Drop for TrayIcons {
 struct TrayThreadState {
     status: TrayStatus,
     node_name: String,
+    web_enabled: bool,
     url: String,
     pin: String,
     autostart: bool,
@@ -244,8 +249,10 @@ impl TrayHandle {
         self.wake();
     }
 
-    pub fn set_web_info(&self, url: String, pin: String) {
-        let _ = self.update_tx.send(TrayUpdate::WebInfo { url, pin });
+    pub fn set_web_state(&self, enabled: bool, url: String, pin: String) {
+        let _ = self
+            .update_tx
+            .send(TrayUpdate::WebState { enabled, url, pin });
         self.wake();
     }
 }
@@ -253,6 +260,7 @@ impl TrayHandle {
 pub async fn start_tray(
     node_name: String,
     _icons_dir: PathBuf,
+    web_enabled: bool,
     url: String,
     pin: String,
 ) -> Result<(TrayHandle, UnboundedReceiver<TrayCommand>)> {
@@ -266,7 +274,7 @@ pub async fn start_tray(
     thread::Builder::new()
         .name("uziclaw-win-tray".to_string())
         .spawn(move || {
-            run_tray_thread(node_name, url, pin, cmd_tx, update_rx, ready_tx);
+            run_tray_thread(node_name, web_enabled, url, pin, cmd_tx, update_rx, ready_tx);
         })
         .context("Failed to spawn Windows tray thread")?;
 
@@ -344,6 +352,7 @@ fn enable_windows_dark_menus() {
 
 fn run_tray_thread(
     node_name: String,
+    web_enabled: bool,
     url: String,
     pin: String,
     cmd_tx: UnboundedSender<TrayCommand>,
@@ -428,6 +437,7 @@ fn run_tray_thread(
         *slot.borrow_mut() = Some(TrayThreadState {
             status: TrayStatus::Idle,
             node_name,
+            web_enabled,
             url,
             pin,
             autostart,
@@ -506,7 +516,8 @@ unsafe extern "system" fn tray_wnd_proc(
                                 }
                             }
                         }
-                        TrayUpdate::WebInfo { url, pin } => {
+                        TrayUpdate::WebState { enabled, url, pin } => {
+                            st.web_enabled = enabled;
                             st.url = url;
                             st.pin = pin;
                         }
@@ -631,58 +642,78 @@ unsafe fn show_context_menu(hwnd: HWND) {
         }
         pos += 1;
 
-        // 3. Open Web UI
-        let web_bmp = st.menu_icons.get(MenuIconKey::OpenWeb);
-        let web_label = if st.url.is_empty() {
-            "Open Web UI".to_string()
+        // 3. Web Interface live toggle (ON / OFF without restart)
+        let toggle_web_bmp = st.menu_icons.get(if st.web_enabled {
+            MenuIconKey::WebOn
         } else {
-            format!("Open Web UI ({})", st.url)
+            MenuIconKey::WebOff
+        });
+        let toggle_web_label = if st.web_enabled {
+            "Web Interface: ON"
+        } else {
+            "Web Interface: OFF"
         };
         unsafe {
             insert_menu_item(
                 hmenu,
                 pos,
-                ID_OPEN_WEB,
-                &web_label,
-                if st.url.is_empty() {
-                    MFS_DISABLED
-                } else {
-                    MFS_ENABLED
-                },
-                web_bmp,
+                ID_TOGGLE_WEB,
+                toggle_web_label,
+                MFS_ENABLED,
+                toggle_web_bmp,
             );
         }
         pos += 1;
 
-        // 4. Web PIN (click to copy)
-        if !st.pin.is_empty() {
-            let pin_bmp = st.menu_icons.get(MenuIconKey::Pin);
+        if st.web_enabled {
+            // 4. Open UziClaw Web
+            let web_bmp = st.menu_icons.get(MenuIconKey::OpenWeb);
             unsafe {
                 insert_menu_item(
                     hmenu,
                     pos,
-                    ID_PIN_DISPLAY,
-                    &format!("Web PIN: {}  (Click to Copy)", st.pin),
+                    ID_OPEN_WEB,
+                    "Open UziClaw Web",
+                    if st.url.is_empty() {
+                        MFS_DISABLED
+                    } else {
+                        MFS_ENABLED
+                    },
+                    web_bmp,
+                );
+            }
+            pos += 1;
+
+            // 5. Pairing PIN (click to copy)
+            if !st.pin.is_empty() {
+                let pin_bmp = st.menu_icons.get(MenuIconKey::Pin);
+                unsafe {
+                    insert_menu_item(
+                        hmenu,
+                        pos,
+                        ID_PIN_DISPLAY,
+                        &format!("Pairing PIN: {} (Copy)", st.pin),
+                        MFS_ENABLED,
+                        pin_bmp,
+                    );
+                }
+                pos += 1;
+            }
+
+            // 6. Reset Pairing PIN
+            let reset_bmp = st.menu_icons.get(MenuIconKey::ResetPin);
+            unsafe {
+                insert_menu_item(
+                    hmenu,
+                    pos,
+                    ID_RESET_PIN,
+                    "Reset Pairing PIN",
                     MFS_ENABLED,
-                    pin_bmp,
+                    reset_bmp,
                 );
             }
             pos += 1;
         }
-
-        // 5. Rotate Web PIN
-        let reset_bmp = st.menu_icons.get(MenuIconKey::ResetPin);
-        unsafe {
-            insert_menu_item(
-                hmenu,
-                pos,
-                ID_RESET_PIN,
-                "Rotate Web PIN",
-                MFS_ENABLED,
-                reset_bmp,
-            );
-        }
-        pos += 1;
 
         unsafe {
             insert_separator(hmenu, pos);
@@ -778,12 +809,20 @@ fn handle_menu_command(hwnd: HWND, id: u32) {
             let url = TRAY_STATE.with(|slot| {
                 slot.borrow()
                     .as_ref()
+                    .filter(|st| st.web_enabled)
                     .map(|st| st.url.clone())
                     .unwrap_or_default()
             });
             if !url.is_empty() {
                 open_url(&url);
             }
+        }
+        ID_TOGGLE_WEB => {
+            TRAY_STATE.with(|slot| {
+                if let Some(st) = slot.borrow().as_ref() {
+                    let _ = st.cmd_tx.send(TrayCommand::ToggleWeb);
+                }
+            });
         }
         ID_PIN_DISPLAY => {
             let pin = TRAY_STATE.with(|slot| {
@@ -1210,6 +1249,40 @@ fn render_menu_icon_rgba(key: MenuIconKey, target_size: i32) -> Vec<u8> {
         MenuIconKey::StatusError => {
             c.fill_circle(cx, cy, sf * 0.36, [239, 68, 68, 85]);
             c.fill_circle(cx, cy, sf * 0.25, [239, 68, 68, 255]);
+        }
+        MenuIconKey::WebOn => {
+            // Vivid green badge with checkmark
+            c.fill_rounded_rect(
+                pad,
+                pad,
+                sf - 2.0 * pad,
+                sf - 2.0 * pad,
+                sf * 0.22,
+                [34, 197, 94, 255],
+            );
+            let cw = (sf * 0.11).max(3.5);
+            c.draw_capsule(sf * 0.27, sf * 0.53, sf * 0.43, sf * 0.69, cw, WHITE);
+            c.draw_capsule(sf * 0.43, sf * 0.69, sf * 0.74, sf * 0.34, cw, WHITE);
+        }
+        MenuIconKey::WebOff => {
+            // Muted slate outline badge
+            c.fill_rounded_rect(
+                pad,
+                pad,
+                sf - 2.0 * pad,
+                sf - 2.0 * pad,
+                sf * 0.22,
+                [148, 163, 184, 30],
+            );
+            c.stroke_rounded_rect(
+                pad,
+                pad,
+                sf - 2.0 * pad,
+                sf - 2.0 * pad,
+                sf * 0.22,
+                (sf * 0.08).max(3.0),
+                [148, 163, 184, 225],
+            );
         }
         MenuIconKey::OpenWeb => {
             // Vivid sky-blue globe with meridians

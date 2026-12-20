@@ -438,6 +438,35 @@ fn parse_dotenv_value(v: &str) -> String {
     v.to_string()
 }
 
+/// Persists `WEB_ENABLED=true|false` in `<project_root>/.env` while preserving all other lines.
+pub fn save_dotenv_bool(path: &Path, key: &str, value: bool) -> std::io::Result<()> {
+    let val_str = if value { "true" } else { "false" };
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let mut lines: Vec<String> = Vec::new();
+    let mut replaced = false;
+
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        let body = trimmed.strip_prefix("export ").map(str::trim).unwrap_or(trimmed);
+        if let Some((k, _)) = body.split_once('=') {
+            if k.trim() == key {
+                lines.push(format!("{key}={val_str}"));
+                replaced = true;
+                continue;
+            }
+        }
+        lines.push(line.to_string());
+    }
+
+    if !replaced {
+        lines.push(format!("{key}={val_str}"));
+    }
+
+    let mut out = lines.join("\n");
+    out.push('\n');
+    std::fs::write(path, out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,5 +480,17 @@ mod tests {
         assert_eq!(parse_dotenv_value("\"quoted val\""), "quoted val");
         assert_eq!(parse_dotenv_value("'single val'"), "single val");
         assert_eq!(parse_dotenv_value(""), "");
+    }
+
+    #[test]
+    fn saves_dotenv_bool_in_place_or_appends() {
+        let dir = tempfile::tempdir().unwrap();
+        let env_path = dir.path().join(".env");
+        std::fs::write(&env_path, "# header\nFOO=bar\nWEB_ENABLED=true\n").unwrap();
+        save_dotenv_bool(&env_path, "WEB_ENABLED", false).unwrap();
+        let after = std::fs::read_to_string(&env_path).unwrap();
+        assert!(after.contains("FOO=bar"));
+        assert!(after.contains("WEB_ENABLED=false"));
+        assert!(!after.contains("WEB_ENABLED=true"));
     }
 }

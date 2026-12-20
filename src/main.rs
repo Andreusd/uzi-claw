@@ -13,7 +13,7 @@ mod tls;
 mod web;
 mod web_auth;
 
-use crate::config::Config;
+use crate::config::{Config, save_dotenv_bool};
 use crate::db::{ScheduleDb, SessionDb};
 use crate::harness::HarnessRegistry;
 use crate::media::cleanup_old_media;
@@ -25,7 +25,7 @@ use crate::sessions::SessionManager;
 use crate::telegram::api::TelegramClient;
 use crate::telegram::auth::TelegramAuth;
 use crate::telegram::commands::BotContext;
-use crate::web::{WebContext, start_web_server};
+use crate::web::{WebContext, WebServerHandle, start_web_server};
 use crate::web_auth::WebAuthManager;
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
@@ -445,25 +445,38 @@ async fn run_daemon(cfg: Config) -> Result<()> {
         Arc::clone(&mesh),
         Arc::clone(&sleep),
     );
-    if let Err(e) = start_web_server(Arc::clone(&web_ctx)).await {
-        error!("Failed to start Web UI server: {e}");
-    } else if cfg.web_enabled {
-        info!("Web UI URL: {} | 6-digit PIN: {}", web_ctx.url(), web_auth.pin());
-    }
+    let initial_web_handle: Option<WebServerHandle> = if cfg.web_enabled {
+        match start_web_server(Arc::clone(&web_ctx)).await {
+            Ok(h) => {
+                info!("Web UI URL: {} | 6-digit PIN: {}", web_ctx.url(), web_auth.pin());
+                Some(h)
+            }
+            Err(e) => {
+                error!("Failed to start Web UI server: {e}");
+                None
+            }
+        }
+    } else {
+        info!("UziClaw Web UI disabled (WEB_ENABLED=false)");
+        None
+    };
+    let web_running_initial = initial_web_handle.is_some();
+    let web_server = Arc::new(tokio::sync::Mutex::new(initial_web_handle));
 
     // Native system tray
     if cfg.enable_tray_icon {
         let web_url = web_ctx.url();
         let web_pin = web_auth.pin();
+        let env_path = cfg.project_root.join(".env");
 
         #[cfg(target_os = "linux")]
         {
             let initial_activity = sessions.tray_activity(mesh.active_job_count().await).await;
-            let env_path = cfg.project_root.join(".env");
             match crate::platform::tray_linux::start_tray(
                 cfg.mesh_node_name.clone(),
                 cfg.icons_dir.clone(),
-                env_path,
+                env_path.clone(),
+                web_running_initial,
                 web_url.clone(),
                 web_pin.clone(),
                 initial_activity.clone(),
@@ -474,6 +487,9 @@ async fn run_daemon(cfg: Config) -> Result<()> {
                     let auth_tray = Arc::clone(&web_auth);
                     let sess_cmd = Arc::clone(&sessions);
                     let mesh_cmd = Arc::clone(&mesh);
+                    let web_srv_cmd = Arc::clone(&web_server);
+                    let web_ctx_cmd = Arc::clone(&web_ctx);
+                    let env_cmd = env_path.clone();
                     let handle_cmd = tray_handle.clone();
                     let url_cmd = web_url.clone();
                     tokio::spawn(async move {
@@ -499,9 +515,34 @@ async fn run_daemon(cfg: Config) -> Result<()> {
                                         .await;
                                     handle_cmd.set_activity(act);
                                 }
+                                TrayCommand::ToggleWeb => {
+                                    let mut guard = web_srv_cmd.lock().await;
+                                    let now_enabled = if let Some(h) = guard.take() {
+                                        h.stop().await;
+                                        false
+                                    } else {
+                                        match start_web_server(Arc::clone(&web_ctx_cmd)).await {
+                                            Ok(h) => {
+                                                *guard = Some(h);
+                                                true
+                                            }
+                                            Err(e) => {
+                                                error!("Failed to start Web UI server: {e}");
+                                                false
+                                            }
+                                        }
+                                    };
+                                    let _ = save_dotenv_bool(&env_cmd, "WEB_ENABLED", now_enabled);
+                                    handle_cmd.set_web_state(
+                                        now_enabled,
+                                        url_cmd.clone(),
+                                        auth_tray.pin(),
+                                    );
+                                }
                                 TrayCommand::ResetPin => {
                                     if let Ok(new_pin) = auth_tray.rotate() {
-                                        handle_cmd.set_web_info(url_cmd.clone(), new_pin);
+                                        let is_on = web_srv_cmd.lock().await.is_some();
+                                        handle_cmd.set_web_state(is_on, url_cmd.clone(), new_pin);
                                     }
                                 }
                                 TrayCommand::Quit => break,
@@ -512,16 +553,20 @@ async fn run_daemon(cfg: Config) -> Result<()> {
                     let sess_tray = Arc::clone(&sessions);
                     let mesh_tray = Arc::clone(&mesh);
                     let auth_poll = Arc::clone(&web_auth);
+                    let web_srv_poll = Arc::clone(&web_server);
                     let url_poll = web_url.clone();
                     tokio::spawn(async move {
                         let mut last_activity = initial_activity;
                         let mut last_pin = web_pin;
+                        let mut last_web = web_running_initial;
                         loop {
                             tokio::time::sleep(Duration::from_secs(2)).await;
                             let current_pin = auth_poll.pin();
-                            if current_pin != last_pin {
+                            let current_web = web_srv_poll.lock().await.is_some();
+                            if current_pin != last_pin || current_web != last_web {
                                 last_pin = current_pin.clone();
-                                tray_handle.set_web_info(url_poll.clone(), current_pin);
+                                last_web = current_web;
+                                tray_handle.set_web_state(current_web, url_poll.clone(), current_pin);
                             }
                             let act = sess_tray
                                 .tray_activity(mesh_tray.active_job_count().await)
@@ -542,6 +587,7 @@ async fn run_daemon(cfg: Config) -> Result<()> {
             match crate::platform::tray_windows::start_tray(
                 cfg.mesh_node_name.clone(),
                 cfg.icons_dir.clone(),
+                web_running_initial,
                 web_url.clone(),
                 web_pin.clone(),
             )
@@ -549,15 +595,43 @@ async fn run_daemon(cfg: Config) -> Result<()> {
             {
                 Ok((tray_handle, mut tray_rx)) => {
                     let auth_tray = Arc::clone(&web_auth);
+                    let web_srv_cmd = Arc::clone(&web_server);
+                    let web_ctx_cmd = Arc::clone(&web_ctx);
+                    let env_cmd = env_path.clone();
                     let handle_cmd = tray_handle.clone();
                     let url_cmd = web_url.clone();
                     tokio::spawn(async move {
                         use crate::platform::tray_windows::TrayCommand;
                         while let Some(cmd) = tray_rx.recv().await {
                             match cmd {
+                                TrayCommand::ToggleWeb => {
+                                    let mut guard = web_srv_cmd.lock().await;
+                                    let now_enabled = if let Some(h) = guard.take() {
+                                        h.stop().await;
+                                        false
+                                    } else {
+                                        match start_web_server(Arc::clone(&web_ctx_cmd)).await {
+                                            Ok(h) => {
+                                                *guard = Some(h);
+                                                true
+                                            }
+                                            Err(e) => {
+                                                error!("Failed to start Web UI server: {e}");
+                                                false
+                                            }
+                                        }
+                                    };
+                                    let _ = save_dotenv_bool(&env_cmd, "WEB_ENABLED", now_enabled);
+                                    handle_cmd.set_web_state(
+                                        now_enabled,
+                                        url_cmd.clone(),
+                                        auth_tray.pin(),
+                                    );
+                                }
                                 TrayCommand::ResetPin => {
                                     if let Ok(new_pin) = auth_tray.rotate() {
-                                        handle_cmd.set_web_info(url_cmd.clone(), new_pin);
+                                        let is_on = web_srv_cmd.lock().await.is_some();
+                                        handle_cmd.set_web_state(is_on, url_cmd.clone(), new_pin);
                                     }
                                 }
                                 TrayCommand::Quit => break,
