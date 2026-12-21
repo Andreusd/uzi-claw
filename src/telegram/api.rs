@@ -162,6 +162,16 @@ pub struct TelegramClient {
     me: RwLock<Option<TgUser>>,
 }
 
+pub struct TypingIndicator {
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for TypingIndicator {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
 impl TelegramClient {
     pub fn new(token: String) -> Self {
         let http = Client::builder()
@@ -277,7 +287,18 @@ impl TelegramClient {
         thread_id: Option<i64>,
         reply_markup: Option<Value>,
     ) -> Result<TgMessage> {
-        self.send_internal(chat_id, text, thread_id, None, reply_markup, true)
+        self.send_internal(chat_id, text, thread_id, None, reply_markup, true, false)
+            .await
+    }
+
+    pub async fn safe_send_silent(
+        &self,
+        chat_id: i64,
+        text: &str,
+        thread_id: Option<i64>,
+        reply_markup: Option<Value>,
+    ) -> Result<TgMessage> {
+        self.send_internal(chat_id, text, thread_id, None, reply_markup, true, true)
             .await
     }
 
@@ -299,6 +320,30 @@ impl TelegramClient {
             Some(orig.message_id),
             reply_markup,
             true,
+            false,
+        )
+        .await
+    }
+
+    pub async fn safe_reply_silent(
+        &self,
+        orig: &TgMessage,
+        text: &str,
+        reply_markup: Option<Value>,
+    ) -> Result<TgMessage> {
+        let tid = if orig.is_topic_message {
+            orig.message_thread_id
+        } else {
+            None
+        };
+        self.send_internal(
+            orig.chat.id,
+            text,
+            tid,
+            Some(orig.message_id),
+            reply_markup,
+            true,
+            true,
         )
         .await
     }
@@ -311,6 +356,7 @@ impl TelegramClient {
         reply_to: Option<i64>,
         reply_markup: Option<Value>,
         use_html: bool,
+        disable_notification: bool,
     ) -> Result<TgMessage> {
         if text.is_empty() {
             bail!("Empty message text");
@@ -332,6 +378,9 @@ impl TelegramClient {
         if use_html {
             payload["parse_mode"] = Value::String("HTML".into());
         }
+        if disable_notification {
+            payload["disable_notification"] = Value::Bool(true);
+        }
         if let Some(tid) = thread_id {
             payload["message_thread_id"] = Value::from(tid);
         }
@@ -346,11 +395,33 @@ impl TelegramClient {
             Ok(msg) => Ok(msg),
             Err(e) if use_html && is_parse_error(&e.to_string()) => {
                 debug!("HTML parse error in sendMessage ({e}), falling back to plain text");
-                Box::pin(self.send_internal(chat_id, text, thread_id, reply_to, reply_markup, false))
-                    .await
+                Box::pin(self.send_internal(
+                    chat_id,
+                    text,
+                    thread_id,
+                    reply_to,
+                    reply_markup,
+                    false,
+                    disable_notification,
+                ))
+                .await
             }
             Err(e) => Err(e),
         }
+    }
+
+    #[allow(dead_code)]
+    pub async fn delete_message(&self, chat_id: i64, message_id: i64) {
+        let _ = self
+            .post_json::<Value>(
+                "deleteMessage",
+                &json!({
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                }),
+                1,
+            )
+            .await;
     }
 
     pub async fn safe_edit(
@@ -420,6 +491,50 @@ impl TelegramClient {
         let _ = self
             .post_json::<Value>("answerCallbackQuery", &body, 1)
             .await;
+    }
+
+    pub async fn send_chat_action(&self, chat_id: i64, action: &str, thread_id: Option<i64>) {
+        let mut body = json!({
+            "chat_id": chat_id,
+            "action": action,
+        });
+        if let Some(tid) = thread_id.filter(|&t| t > 1) {
+            body["message_thread_id"] = json!(tid);
+        }
+        let _ = self.post_json::<Value>("sendChatAction", &body, 1).await;
+    }
+
+    pub async fn set_message_reaction(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        emoji: Option<&str>,
+    ) {
+        let reaction = match emoji {
+            Some(e) => json!([{"type": "emoji", "emoji": e}]),
+            None => json!([]),
+        };
+        let body = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "reaction": reaction,
+        });
+        let _ = self
+            .post_json::<Value>("setMessageReaction", &body, 1)
+            .await;
+    }
+
+    /// Starts a background `typing` chat action loop (renewed every 4s) for the given chat/topic.
+    /// Automatically stops when the returned guard is dropped.
+    pub fn start_typing(self: &std::sync::Arc<Self>, chat_id: i64, thread_id: Option<i64>) -> TypingIndicator {
+        let tg = std::sync::Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            loop {
+                tg.send_chat_action(chat_id, "typing", thread_id).await;
+                tokio::time::sleep(Duration::from_secs(4)).await;
+            }
+        });
+        TypingIndicator { handle }
     }
 
     pub async fn create_forum_topic(

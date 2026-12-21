@@ -28,6 +28,9 @@ static RE_LINK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)").unwrap());
 static RE_ITALIC_STAR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\*([^\*\s\n](?:[^\*\n]*?[^\*\s\n])?)\*").unwrap());
+static RE_ITALIC_UNDER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)(^|[\s(\[—\-])_([^_\s\n](?:[^_\n]*?[^_\s\n])?)_($|[\s)\].,!?;:—\-])").unwrap()
+});
 static RE_THOUGHT_CLEAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[*_`#]").unwrap());
 static RE_HTML_ENTITY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"&(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);").unwrap());
@@ -190,6 +193,17 @@ pub fn markdown_to_telegram_html(input: &str) -> String {
         })
         .into_owned();
     text = RE_ITALIC_STAR.replace_all(&text, "<i>$1</i>").into_owned();
+    // Apply underscore italic twice so adjacent `_a_ _b_` spans both match cleanly
+    // without touching snake_case identifiers like `foo_bar_baz`.
+    for _ in 0..2 {
+        let next = RE_ITALIC_UNDER
+            .replace_all(&text, "${1}<i>${2}</i>${3}")
+            .into_owned();
+        if next == text {
+            break;
+        }
+        text = next;
+    }
 
     // 15. Restore inline code & code blocks
     for (i, ic) in inline_codes.iter().enumerate() {
@@ -794,6 +808,18 @@ mod tests {
         assert!(html.contains("<b>bold</b>"));
         assert!(html.contains("<code>code &lt;x&gt;</code>"));
         assert!(html.contains("<pre><code class=\"language-rs\">fn main() {}</code></pre>"));
+    }
+
+    #[test]
+    fn converts_underscore_italics_without_breaking_snake_case() {
+        let html = markdown_to_telegram_html(
+            "⏳ _Aguardando turno anterior finalizar..._\nStatus _(Rust v2.0)_ — _um_ _dois_\nvar foo_bar_baz stays intact",
+        );
+        assert!(html.contains("⏳ <i>Aguardando turno anterior finalizar...</i>"));
+        assert!(html.contains("<i>(Rust v2.0)</i>"));
+        assert!(html.contains("<i>um</i> <i>dois</i>"));
+        assert!(html.contains("foo_bar_baz"));
+        assert!(!html.contains("<i>bar</i>"));
     }
 
     #[test]

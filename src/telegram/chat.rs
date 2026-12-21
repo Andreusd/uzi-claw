@@ -383,7 +383,7 @@ pub async fn handle_messages(
 
     let status_msg = if is_general {
         ctx.tg
-            .safe_send(
+            .safe_send_silent(
                 target_msg.chat.id,
                 &init_status,
                 target_thread_id,
@@ -393,7 +393,7 @@ pub async fn handle_messages(
             .ok()
     } else {
         ctx.tg
-            .safe_reply(
+            .safe_reply_silent(
                 &target_msg,
                 &init_status,
                 Some(TelegramClient::interrupt_keyboard()),
@@ -407,13 +407,18 @@ pub async fn handle_messages(
         st.queued_count += 1;
         (st.queue_generation, st.is_busy)
     };
+
+    let status_mid = status_msg.as_ref().map(|m| m.message_id);
     if was_busy {
-        if let Some(sm) = &status_msg {
+        ctx.tg
+            .set_message_reaction(target_msg.chat.id, target_msg.message_id, Some("🫡"))
+            .await;
+        if let Some(mid) = status_mid {
             let _ = ctx
                 .tg
                 .safe_edit(
-                    sm.chat.id,
-                    sm.message_id,
+                    target_msg.chat.id,
+                    mid,
                     "⏳ _Aguardando turno anterior finalizar..._",
                     Some(TelegramClient::interrupt_keyboard()),
                 )
@@ -458,10 +463,13 @@ pub async fn handle_messages(
     };
 
     if cancelled_before_start {
-        if let Some(sm) = &status_msg {
+        ctx.tg
+            .set_message_reaction(target_msg.chat.id, target_msg.message_id, None)
+            .await;
+        if let Some(mid) = status_mid {
             let _ = ctx
                 .tg
-                .safe_edit(sm.chat.id, sm.message_id, "⏹️ Turno cancelado na fila.", None)
+                .safe_edit(target_msg.chat.id, mid, "⏹️ Turno cancelado na fila.", None)
                 .await;
         }
         return;
@@ -472,8 +480,16 @@ pub async fn handle_messages(
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
 
     let tg_stream = Arc::clone(&ctx.tg);
-    let status_mid = status_msg.as_ref().map(|m| m.message_id);
     let chat_id = target_msg.chat.id;
+
+    // Live Telegram indicators: 👀 reaction on user message + animated "typing..." in topic list
+    ctx.tg
+        .set_message_reaction(chat_id, target_msg.message_id, Some("👀"))
+        .await;
+    let typing_guard = ctx.tg.start_typing(chat_id, target_thread_id);
+
+    // Live silent progress dashboard; deleted at turn end so the final response arrives
+    // as a brand-new message with unread badge + push notification.
     let stream_task = tokio::spawn(async move {
         let mut tracker = LiveStatusTracker::new(None, 3);
         let mut last_edit = Instant::now() - Duration::from_secs(10);
@@ -485,8 +501,8 @@ pub async fn handle_messages(
                 AgentEvent::TextDelta { text } => tracker.on_text_delta(&text),
                 _ => continue,
             }
-            if last_edit.elapsed() >= Duration::from_millis(1500) {
-                if let Some(mid) = status_mid {
+            if let Some(mid) = status_mid {
+                if last_edit.elapsed() >= Duration::from_millis(1500) {
                     let _ = tg_stream
                         .safe_edit(
                             chat_id,
@@ -503,6 +519,7 @@ pub async fn handle_messages(
 
     let result = harness.run(req, control, Some(ev_tx)).await;
     let _ = stream_task.await;
+    drop(typing_guard);
 
     {
         let mut st = session.state.lock().await;
@@ -517,26 +534,37 @@ pub async fn handle_messages(
     ctx.sessions.save_handle(&session).await;
 
     if result.status == "ERROR" {
+        ctx.tg
+            .set_message_reaction(chat_id, target_msg.message_id, Some("👎"))
+            .await;
         let err_text = format!(
             "❌ **Erro ({}):**\n`{}`",
             harness.id(),
             result.error.unwrap_or_else(|| "Unknown error".into())
         );
+        let mut edited = false;
         if let Some(mid) = status_mid {
-            if ctx.tg.safe_edit(chat_id, mid, &err_text, None).await.is_err() {
-                if is_general {
-                    let _ = ctx.tg.safe_send(chat_id, &err_text, target_thread_id, None).await;
-                } else {
-                    let _ = ctx.tg.safe_reply(&target_msg, &err_text, None).await;
-                }
+            edited = ctx.tg.safe_edit(chat_id, mid, &err_text, None).await.is_ok();
+        }
+        if !edited {
+            if is_general {
+                let _ = ctx.tg.safe_send(chat_id, &err_text, target_thread_id, None).await;
+            } else {
+                let _ = ctx.tg.safe_reply(&target_msg, &err_text, None).await;
             }
-        } else if is_general {
-            let _ = ctx.tg.safe_send(chat_id, &err_text, target_thread_id, None).await;
-        } else {
-            let _ = ctx.tg.safe_reply(&target_msg, &err_text, None).await;
+        }
+        if edited {
+            let _ = ctx
+                .tg
+                .safe_send(chat_id, "❌ Tarefa finalizada com erro.", target_thread_id, None)
+                .await;
         }
         return;
     }
+
+    ctx.tg
+        .set_message_reaction(chat_id, target_msg.message_id, Some("👍"))
+        .await;
 
     let response_text = dispatch_media_tags(ctx, &result.response, chat_id, target_thread_id).await;
     let final_text = if response_text.trim().is_empty() {
@@ -561,6 +589,12 @@ pub async fn handle_messages(
         for chunk in chunks.iter().skip(1) {
             let _ = ctx.tg.safe_send(chat_id, chunk, target_thread_id, None).await;
         }
+        // Send a short fresh completion message so Telegram triggers unread badge,
+        // topic bump, and push notification even when the answer was delivered via edit.
+        let _ = ctx
+            .tg
+            .safe_send(chat_id, "✅ Tarefa concluída.", target_thread_id, None)
+            .await;
     }
 
     // Refine voice-note topic title & icon after response
@@ -632,7 +666,7 @@ pub async fn execute_terminal_command(ctx: &BotContext, msg: &TgMessage, command
 
     let status_msg = if is_general {
         ctx.tg
-            .safe_send(
+            .safe_send_silent(
                 msg.chat.id,
                 &format!("💻 `$ {cmd_preview}`\n⏳ _Running..._"),
                 target_tid,
@@ -642,7 +676,7 @@ pub async fn execute_terminal_command(ctx: &BotContext, msg: &TgMessage, command
             .ok()
     } else {
         ctx.tg
-            .safe_reply(
+            .safe_reply_silent(
                 msg,
                 &format!("💻 `$ {cmd_preview}`\n⏳ _Running..._"),
                 Some(TelegramClient::interrupt_keyboard()),
@@ -651,7 +685,24 @@ pub async fn execute_terminal_command(ctx: &BotContext, msg: &TgMessage, command
             .ok()
     };
 
+    ctx.tg
+        .set_message_reaction(msg.chat.id, msg.message_id, Some("👀"))
+        .await;
+    let typing_guard = ctx.tg.start_typing(msg.chat.id, target_tid);
+
     let res = term_runner.run(command, &cwd, 120).await;
+    drop(typing_guard);
+    ctx.tg
+        .set_message_reaction(
+            msg.chat.id,
+            msg.message_id,
+            if res.status == "ERROR" || res.status == "TIMEOUT" {
+                Some("👎")
+            } else {
+                Some("👍")
+            },
+        )
+        .await;
 
     {
         let mut st = session.state.lock().await;
@@ -685,6 +736,12 @@ pub async fn execute_terminal_command(ctx: &BotContext, msg: &TgMessage, command
         for chunk in chunks.iter().skip(1) {
             let _ = ctx.tg.safe_send(msg.chat.id, chunk, target_tid, None).await;
         }
+        let done_note = if res.status == "ERROR" || res.status == "TIMEOUT" {
+            "❌ Tarefa finalizada com erro."
+        } else {
+            "✅ Tarefa concluída."
+        };
+        let _ = ctx.tg.safe_send(msg.chat.id, done_note, target_tid, None).await;
     }
     info!("Terminal command completed: status={}, exit={}", res.status, res.exit_code);
 }
