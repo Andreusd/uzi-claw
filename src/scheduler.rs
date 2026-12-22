@@ -218,6 +218,63 @@ impl SchedulerService {
             }
         }
 
+        let session = self.sessions.get_session(job.chat_id, target_thread_id).await;
+        let my_gen = {
+            let mut st = session.state.lock().await;
+            st.queued_count += 1;
+            st.queue_generation
+        };
+
+        let _turn_guard = session.turn_lock.lock().await;
+
+        let (cancelled_before_start, req_params, harness_id) = {
+            let mut st = session.state.lock().await;
+            st.queued_count = st.queued_count.saturating_sub(1);
+            if st.cancel_requested || st.queue_generation != my_gen {
+                st.cancel_requested = false;
+                (true, None, st.harness.clone())
+            } else {
+                st.is_busy = true;
+                st.cancel_requested = false;
+                st.runner_control = control.clone();
+
+                let cwd = job
+                    .target_cwd
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| st.cwd.clone());
+
+                let full_prompt = format!(
+                    "[Context: Scheduled Task #{} triggered {} via UziClaw Scheduler. \
+                     Description: {}. \
+                     Please execute the requested action and report concise results to the user.]\n\n{}",
+                    job.id,
+                    if is_manual { "manually" } else { "automatically" },
+                    job.human_desc,
+                    job.prompt
+                );
+
+                (
+                    false,
+                    Some(RunRequest {
+                        prompt: full_prompt,
+                        conversation_id: st.conversation_id.clone(),
+                        cwd,
+                        autopilot: true,
+                        mode: st.mode.clone(),
+                        model: st.model.clone(),
+                        effort: st.effort.clone(),
+                    }),
+                    st.harness.clone(),
+                )
+            }
+        };
+
+        if cancelled_before_start {
+            info!("Scheduled task #{} dropped because queue was cancelled.", job.id);
+            return;
+        }
+
         {
             self.active_controls.lock().await.insert(
                 job.id,
@@ -233,7 +290,7 @@ impl SchedulerService {
         );
 
         let status_msg = if let Some(tg) = &self.tg {
-            tg.safe_send(
+            tg.safe_send_silent(
                 job.chat_id,
                 &format!("{header}\n\n⏳ _Executando..._"),
                 target_thread_id,
@@ -245,11 +302,13 @@ impl SchedulerService {
             None
         };
 
-        let harness = self.harnesses.get_or_default(self.harnesses.default_id());
-        let cwd = job
-            .target_cwd
-            .clone()
-            .unwrap_or_else(|| self.cfg.default_workspace.clone());
+        let typing_guard = self
+            .tg
+            .as_ref()
+            .map(|tg| tg.start_typing(job.chat_id, target_thread_id));
+
+        let harness = self.harnesses.get_or_default(&harness_id);
+        let req = req_params.unwrap();
 
         let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
         let tg_stream = self.tg.clone();
@@ -284,27 +343,27 @@ impl SchedulerService {
             }
         });
 
-        let result = harness
-            .run(
-                RunRequest {
-                    prompt: job.prompt.clone(),
-                    conversation_id: None,
-                    cwd,
-                    autopilot: self.cfg.autopilot_default,
-                    mode: self.cfg.default_mode.clone(),
-                    model: self.cfg.default_model.clone(),
-                    effort: self.cfg.default_effort.clone(),
-                },
-                control,
-                Some(tx),
-            )
-            .await;
+        let result = harness.run(req, control, Some(tx)).await;
 
         let _ = stream_task.await;
+        drop(typing_guard);
         self.active_controls.lock().await.remove(&job.id);
 
+        {
+            let mut st = session.state.lock().await;
+            st.is_busy = false;
+            if let Some(cid) = &result.conversation_id {
+                st.conversation_id = Some(cid.clone());
+            }
+            if let Some(tid) = target_thread_id {
+                st.forum_topic_id = Some(tid);
+            }
+        }
+        self.sessions.save_handle(&session).await;
+
         if let Some(tg) = &self.tg {
-            let final_text = if result.status == "ERROR" {
+            let is_err = result.status == "ERROR";
+            let final_text = if is_err {
                 format!(
                     "{header}\n\n❌ **Erro:** `{}`",
                     result.error.as_deref().unwrap_or("Unknown error")
@@ -326,6 +385,16 @@ impl SchedulerService {
                 }
                 for chunk in chunks.iter().skip(1) {
                     let _ = tg.safe_send(job.chat_id, chunk, target_thread_id, None).await;
+                }
+                if edited {
+                    let done_note = if is_err {
+                        "❌ Tarefa agendada finalizada com erro."
+                    } else {
+                        "✅ Tarefa agendada concluída."
+                    };
+                    let _ = tg
+                        .safe_send(job.chat_id, done_note, target_thread_id, None)
+                        .await;
                 }
             }
         }
