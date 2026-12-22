@@ -322,7 +322,7 @@ async fn cmd_help(ctx: &BotContext, msg: &TgMessage) {
         .unwrap_or("there");
     let text = format!(
         "👋 Hello {first}!\n\n\
-         I am **UziClaw (Rust v2.0)**, your multi-harness AI agent bridge.\n\
+         I am **UziClaw**, your multi-harness AI agent bridge.\n\
          Send me any message, photo, voice note, video, or document.\n\n\
          🛠 **Available Commands:**\n\
          • `/status` - Current session, harness, model & directory\n\
@@ -369,7 +369,7 @@ async fn cmd_status(ctx: &BotContext, msg: &TgMessage) {
         .unwrap_or("*(None - will create new)*");
     let uid = msg.from.as_ref().map(|u| u.id.to_string()).unwrap_or_else(|| "unknown".into());
     let text = format!(
-        "📊 **UziClaw Session Status** _(Rust v2.0)_\n\n\
+        "📊 **UziClaw Session Status**\n\n\
          • **Status:** {status_str}\n\
          • **Telegram User ID:** `{uid}`\n\
          • **Harness:** `{}` ({})\n\

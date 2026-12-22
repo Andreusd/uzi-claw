@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Builds and installs UziClaw Rust v2.0 on Windows.
+    Builds and installs UziClaw on Windows.
 .DESCRIPTION
     Builds the release binaries (`uziclaw.exe` CLI/daemon and `uziclaww.exe` silent background
     launcher), installs them to `%LOCALAPPDATA%\UziClaw`, adds the directory to the user PATH,

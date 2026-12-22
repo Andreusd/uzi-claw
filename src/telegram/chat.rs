@@ -58,7 +58,7 @@ pub fn build_prompt_with_context(
     };
 
     format!(
-        "[Context: You are UziClaw (Rust v2.0, harness '{harness_id}'), an autonomous personal AI assistant \
+        "[Context: You are UziClaw (harness '{harness_id}'), an autonomous personal AI assistant \
          running locally on the user's machine and communicating via Telegram with {user_str}. \
          Keep responses clear, concise, and mobile-friendly where appropriate. Avoid expecting interactive terminal input. \
          When the user requests a scheduled or recurring task, register it using: \

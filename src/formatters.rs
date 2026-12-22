@@ -813,10 +813,10 @@ mod tests {
     #[test]
     fn converts_underscore_italics_without_breaking_snake_case() {
         let html = markdown_to_telegram_html(
-            "⏳ _Aguardando turno anterior finalizar..._\nStatus _(Rust v2.0)_ — _um_ _dois_\nvar foo_bar_baz stays intact",
+            "⏳ _Aguardando turno anterior finalizar..._\nStatus _(Online)_ — _um_ _dois_\nvar foo_bar_baz stays intact",
         );
         assert!(html.contains("⏳ <i>Aguardando turno anterior finalizar...</i>"));
-        assert!(html.contains("<i>(Rust v2.0)</i>"));
+        assert!(html.contains("<i>(Online)</i>"));
         assert!(html.contains("<i>um</i> <i>dois</i>"));
         assert!(html.contains("foo_bar_baz"));
         assert!(!html.contains("<i>bar</i>"));

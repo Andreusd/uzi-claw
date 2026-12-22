@@ -1,4 +1,4 @@
-# 🦀 UziClaw v2.0 — Multi-Harness AI Bridge, UziMesh & HTTPS Web UI (Rust)
+# 🦀 UziClaw — Multi-Harness AI Bridge, UziMesh & HTTPS Web UI
 
 Single-binary **Rust** bridge connecting **Telegram**, **UziMesh (LAN agent-to-agent network)**, and an embedded **Uzi-style HTTPS PWA Web UI** to multiple local AI CLI harnesses:
 

@@ -616,7 +616,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
                 hmenu,
                 pos,
                 ID_HEADER,
-                &format!("UziClaw v2.0 ({})", st.node_name),
+                &format!("UziClaw ({})", st.node_name),
                 MFS_ENABLED | MFS_DEFAULT,
                 hdr_bmp,
             );
