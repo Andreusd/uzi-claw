@@ -1,6 +1,6 @@
 use crate::formatters::{markdown_to_telegram_html, safe_truncate_html};
 use crate::media::{MediaKind, detect_media_kind};
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use reqwest::Client;
 use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize};
@@ -140,6 +140,8 @@ pub struct TgForumTopic {
 struct TgApiResp<T> {
     ok: bool,
     result: Option<T>,
+    #[serde(default)]
+    error_code: Option<i64>,
     description: Option<String>,
     parameters: Option<TgRespParams>,
 }
@@ -219,14 +221,25 @@ impl TelegramClient {
     ) -> Result<T> {
         let url = format!("{}/{method}", self.base_url);
         let mut last_err = String::new();
-        for attempt in 1..=max_retries {
+        let attempts = max_retries.max(1);
+        for attempt in 1..=attempts {
             let resp = self.http.post(&url).json(body).send().await;
             match resp {
                 Ok(r) => {
-                    let parsed: TgApiResp<T> = r
-                        .json()
-                        .await
-                        .with_context(|| format!("Invalid JSON from Telegram {method}"))?;
+                    let status = r.status();
+                    let parsed: TgApiResp<T> = match r.json().await {
+                        Ok(p) => p,
+                        Err(e) => {
+                            last_err = format!("Invalid JSON from Telegram {method} (HTTP {status}): {e}");
+                            if attempt < attempts {
+                                warn!("{last_err} (attempt {attempt}/{attempts}), retrying...");
+                                let delay = Duration::from_millis(500 * (1u64 << (attempt - 1)));
+                                tokio::time::sleep(delay).await;
+                                continue;
+                            }
+                            bail!("{last_err}");
+                        }
+                    };
                     if parsed.ok {
                         if let Some(res) = parsed.result {
                             return Ok(res);
@@ -235,24 +248,34 @@ impl TelegramClient {
                     }
                     let desc = parsed.description.unwrap_or_else(|| "Unknown error".into());
                     if let Some(ra) = parsed.parameters.and_then(|p| p.retry_after) {
-                        if attempt < max_retries {
-                            warn!("Telegram {method} RetryAfter {ra}s (attempt {attempt}/{max_retries})");
+                        if attempt < attempts {
+                            warn!("Telegram {method} RetryAfter {ra}s (attempt {attempt}/{attempts})");
                             tokio::time::sleep(Duration::from_secs(ra + 1)).await;
                             continue;
                         }
+                    }
+                    let is_server_err = status.is_server_error()
+                        || parsed.error_code.is_some_and(|c| c >= 500)
+                        || is_transient_tg_error(&desc);
+                    if is_server_err && attempt < attempts {
+                        warn!("Telegram {method} transient error '{desc}' (attempt {attempt}/{attempts}), retrying...");
+                        let delay = Duration::from_millis(750 * (1u64 << (attempt - 1)));
+                        tokio::time::sleep(delay).await;
+                        continue;
                     }
                     bail!("{desc}");
                 }
                 Err(e) => {
                     last_err = e.to_string();
-                    if attempt < max_retries {
+                    if attempt < attempts {
+                        warn!("Telegram {method} transport error: {last_err} (attempt {attempt}/{attempts}), retrying...");
                         let delay = Duration::from_millis(500 * (1u64 << (attempt - 1)));
                         tokio::time::sleep(delay).await;
                     }
                 }
             }
         }
-        bail!("Telegram {method} failed after {max_retries} attempts: {last_err}")
+        bail!("Telegram {method} failed after {attempts} attempts: {last_err}")
     }
 
     pub async fn get_me(&self) -> Result<TgUser> {
@@ -444,10 +467,11 @@ impl TelegramClient {
             payload["reply_markup"] = json!({"inline_keyboard": []});
         }
 
-        match self.post_json::<Value>("editMessageText", &payload, 2).await {
+        match self.post_json::<Value>("editMessageText", &payload, 3).await {
             Ok(_) => Ok(()),
             Err(e) if e.to_string().to_lowercase().contains("message is not modified") => Ok(()),
             Err(e) if is_parse_error(&e.to_string()) => {
+                warn!("HTML parse error in editMessageText ({e}), falling back to plain text");
                 let plain = if text.chars().count() > 4000 {
                     let cut: String = text.chars().take(3990).collect();
                     format!("{cut}...")
@@ -461,9 +485,16 @@ impl TelegramClient {
                 });
                 if let Some(rm) = reply_markup {
                     p2["reply_markup"] = rm;
+                } else {
+                    p2["reply_markup"] = json!({"inline_keyboard": []});
                 }
-                let _ = self.post_json::<Value>("editMessageText", &p2, 1).await;
-                Ok(())
+                match self.post_json::<Value>("editMessageText", &p2, 2).await {
+                    Ok(_) => Ok(()),
+                    Err(e2) if e2.to_string().to_lowercase().contains("message is not modified") => {
+                        Ok(())
+                    }
+                    Err(e2) => Err(e2),
+                }
             }
             Err(e) => Err(e),
         }
@@ -682,7 +713,37 @@ impl TelegramClient {
 fn is_parse_error(msg: &str) -> bool {
     let lower = msg.to_lowercase();
     lower.contains("can't parse entities")
-        || lower.contains("tag")
+        || lower.contains("unsupported start tag")
+        || lower.contains("unexpected end tag")
+        || lower.contains("can't find end tag")
+        || lower.contains("entity must be")
         || lower.contains("formatting")
-        || lower.contains("entity")
+}
+
+fn is_transient_tg_error(msg: &str) -> bool {
+    let lower = msg.to_lowercase();
+    lower.contains("bad gateway")
+        || lower.contains("gateway timeout")
+        || lower.contains("internal server error")
+        || lower.contains("service unavailable")
+        || lower.contains("too many requests")
+        || lower.contains("restart")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_parse_and_transient_errors() {
+        assert!(is_parse_error("Bad Request: can't parse entities: Unsupported start tag"));
+        assert!(is_parse_error("Bad Request: can't find end tag corresponding to start tag"));
+        assert!(!is_parse_error("Bad Gateway"));
+        assert!(!is_parse_error("Bad Request: message to edit not found"));
+
+        assert!(is_transient_tg_error("Bad Gateway"));
+        assert!(is_transient_tg_error("504 Gateway Timeout"));
+        assert!(is_transient_tg_error("Too Many Requests"));
+        assert!(!is_transient_tg_error("Bad Request: message is too long"));
+    }
 }

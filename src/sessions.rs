@@ -6,8 +6,21 @@ use crate::terminal_runner::TerminalRunner;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::{Mutex, RwLock};
 use tracing::error;
+
+/// RAII guard tracking an active in-flight turn (including final Telegram message delivery)
+/// so graceful reloads never exit before the response is sent.
+pub struct ActiveTurnGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 #[derive(Clone)]
 pub struct SessionHandle {
@@ -121,6 +134,7 @@ pub struct SessionManager {
     cfg: Config,
     sleep: Arc<SleepInhibitor>,
     sessions: RwLock<HashMap<String, SessionHandle>>,
+    active_turns: Arc<AtomicUsize>,
 }
 
 impl SessionManager {
@@ -130,7 +144,19 @@ impl SessionManager {
             cfg,
             sleep,
             sessions: RwLock::new(HashMap::new()),
+            active_turns: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    pub fn begin_active_turn(&self) -> ActiveTurnGuard {
+        self.active_turns.fetch_add(1, Ordering::SeqCst);
+        ActiveTurnGuard {
+            counter: Arc::clone(&self.active_turns),
+        }
+    }
+
+    pub fn active_turn_count(&self) -> usize {
+        self.active_turns.load(Ordering::SeqCst)
     }
 
     #[allow(dead_code)]
@@ -300,10 +326,17 @@ impl SessionManager {
 
     #[allow(dead_code)]
     pub async fn any_busy(&self) -> bool {
+        if self.active_turn_count() > 0 {
+            return true;
+        }
         let map = self.sessions.read().await;
         for h in map.values() {
             let st = h.state.lock().await;
-            if st.is_busy || st.runner_control.is_running().await || st.terminal_runner.is_running().await {
+            if st.is_busy
+                || st.queued_count > 0
+                || st.runner_control.is_running().await
+                || st.terminal_runner.is_running().await
+            {
                 return true;
             }
         }

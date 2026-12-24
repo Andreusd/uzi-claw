@@ -290,6 +290,7 @@ pub async fn handle_messages(
     mentioned_self: bool,
     bot_username: Option<String>,
 ) {
+    let _active_turn = ctx.sessions.begin_active_turn();
     let Some(target_msg) = messages.last().cloned() else {
         return;
     };
@@ -544,16 +545,29 @@ pub async fn handle_messages(
         );
         let mut edited = false;
         if let Some(mid) = status_mid {
-            edited = ctx.tg.safe_edit(chat_id, mid, &err_text, None).await.is_ok();
-        }
-        if !edited {
-            if is_general {
-                let _ = ctx.tg.safe_send(chat_id, &err_text, target_thread_id, None).await;
-            } else {
-                let _ = ctx.tg.safe_reply(&target_msg, &err_text, None).await;
+            match ctx.tg.safe_edit(chat_id, mid, &err_text, None).await {
+                Ok(()) => edited = true,
+                Err(e) => warn!("Failed to edit status bubble {mid} with error text: {e}"),
             }
         }
-        if edited {
+        let mut delivered = edited;
+        if !edited {
+            let send_res = if is_general {
+                ctx.tg.safe_send(chat_id, &err_text, target_thread_id, None).await
+            } else {
+                ctx.tg.safe_reply(&target_msg, &err_text, None).await
+            };
+            match send_res {
+                Ok(_) => {
+                    delivered = true;
+                    if let Some(mid) = status_mid {
+                        ctx.tg.clear_reply_markup(chat_id, mid).await;
+                    }
+                }
+                Err(e) => error!("Failed to deliver error response to chat {chat_id}: {e}"),
+            }
+        }
+        if delivered {
             let _ = ctx
                 .tg
                 .safe_send(chat_id, "❌ Tarefa finalizada com erro.", target_thread_id, None)
@@ -577,24 +591,57 @@ pub async fn handle_messages(
     if let Some(first) = chunks.first() {
         let mut edited = false;
         if let Some(mid) = status_mid {
-            edited = ctx.tg.safe_edit(chat_id, mid, first, None).await.is_ok();
-        }
-        if !edited {
-            if is_general {
-                let _ = ctx.tg.safe_send(chat_id, first, target_thread_id, None).await;
-            } else {
-                let _ = ctx.tg.safe_reply(&target_msg, first, None).await;
+            match ctx.tg.safe_edit(chat_id, mid, first, None).await {
+                Ok(()) => edited = true,
+                Err(e) => {
+                    warn!("Final safe_edit failed for msg {mid}: {e}; falling back to fresh message");
+                }
             }
         }
-        for chunk in chunks.iter().skip(1) {
-            let _ = ctx.tg.safe_send(chat_id, chunk, target_thread_id, None).await;
+        let mut delivered = edited;
+        if !edited {
+            let send_res = if is_general {
+                ctx.tg.safe_send(chat_id, first, target_thread_id, None).await
+            } else {
+                ctx.tg.safe_reply(&target_msg, first, None).await
+            };
+            match send_res {
+                Ok(_) => {
+                    delivered = true;
+                    if let Some(mid) = status_mid {
+                        ctx.tg.clear_reply_markup(chat_id, mid).await;
+                    }
+                }
+                Err(e) => {
+                    error!("Fallback delivery of final response failed in chat {chat_id}: {e}");
+                    if let Some(mid) = status_mid {
+                        ctx.tg.clear_reply_markup(chat_id, mid).await;
+                    }
+                    let _ = ctx
+                        .tg
+                        .safe_send(
+                            chat_id,
+                            &format!("⚠️ Resposta concluída, mas o envio ao Telegram falhou ({e})."),
+                            target_thread_id,
+                            None,
+                        )
+                        .await;
+                }
+            }
         }
-        // Send a short fresh completion message so Telegram triggers unread badge,
-        // topic bump, and push notification even when the answer was delivered via edit.
-        let _ = ctx
-            .tg
-            .safe_send(chat_id, "✅ Tarefa concluída.", target_thread_id, None)
-            .await;
+        if delivered {
+            for (idx, chunk) in chunks.iter().skip(1).enumerate() {
+                if let Err(e) = ctx.tg.safe_send(chat_id, chunk, target_thread_id, None).await {
+                    error!("Failed to send chunk #{} in chat {chat_id}: {e}", idx + 2);
+                }
+            }
+            // Send a short fresh completion message so Telegram triggers unread badge,
+            // topic bump, and push notification even when the answer was delivered via edit.
+            let _ = ctx
+                .tg
+                .safe_send(chat_id, "✅ Tarefa concluída.", target_thread_id, None)
+                .await;
+        }
     }
 
     // Refine voice-note topic title & icon after response
@@ -628,6 +675,7 @@ pub async fn handle_messages(
 }
 
 pub async fn execute_terminal_command(ctx: &BotContext, msg: &TgMessage, command: &str) {
+    let _active_turn = ctx.sessions.begin_active_turn();
     let is_general = is_forum_general_chat(&msg.chat, Some(msg));
     let cmd_preview = crate::formatters::truncate_chars(command, 50);
 
@@ -724,24 +772,46 @@ pub async fn execute_terminal_command(ctx: &BotContext, msg: &TgMessage, command
     if let Some(first) = chunks.first() {
         let mut edited = false;
         if let Some(sm) = &status_msg {
-            edited = ctx.tg.safe_edit(sm.chat.id, sm.message_id, first, None).await.is_ok();
-        }
-        if !edited {
-            if is_general {
-                let _ = ctx.tg.safe_send(msg.chat.id, first, target_tid, None).await;
-            } else {
-                let _ = ctx.tg.safe_reply(msg, first, None).await;
+            match ctx.tg.safe_edit(sm.chat.id, sm.message_id, first, None).await {
+                Ok(()) => edited = true,
+                Err(e) => warn!("Terminal safe_edit failed for msg {}: {e}", sm.message_id),
             }
         }
-        for chunk in chunks.iter().skip(1) {
-            let _ = ctx.tg.safe_send(msg.chat.id, chunk, target_tid, None).await;
+        let mut delivered = edited;
+        if !edited {
+            let send_res = if is_general {
+                ctx.tg.safe_send(msg.chat.id, first, target_tid, None).await
+            } else {
+                ctx.tg.safe_reply(msg, first, None).await
+            };
+            match send_res {
+                Ok(_) => {
+                    delivered = true;
+                    if let Some(sm) = &status_msg {
+                        ctx.tg.clear_reply_markup(sm.chat.id, sm.message_id).await;
+                    }
+                }
+                Err(e) => {
+                    error!("Failed to deliver terminal output in chat {}: {e}", msg.chat.id);
+                    if let Some(sm) = &status_msg {
+                        ctx.tg.clear_reply_markup(sm.chat.id, sm.message_id).await;
+                    }
+                }
+            }
         }
-        let done_note = if res.status == "ERROR" || res.status == "TIMEOUT" {
-            "❌ Tarefa finalizada com erro."
-        } else {
-            "✅ Tarefa concluída."
-        };
-        let _ = ctx.tg.safe_send(msg.chat.id, done_note, target_tid, None).await;
+        if delivered {
+            for chunk in chunks.iter().skip(1) {
+                if let Err(e) = ctx.tg.safe_send(msg.chat.id, chunk, target_tid, None).await {
+                    error!("Failed to send terminal chunk in chat {}: {e}", msg.chat.id);
+                }
+            }
+            let done_note = if res.status == "ERROR" || res.status == "TIMEOUT" {
+                "❌ Tarefa finalizada com erro."
+            } else {
+                "✅ Tarefa concluída."
+            };
+            let _ = ctx.tg.safe_send(msg.chat.id, done_note, target_tid, None).await;
+        }
     }
     info!("Terminal command completed: status={}, exit={}", res.status, res.exit_code);
 }

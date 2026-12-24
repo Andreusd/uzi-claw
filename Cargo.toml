@@ -76,3 +76,12 @@ lto = true
 codegen-units = 1
 strip = true
 opt-level = "s"
+
+# Fast incremental optimized profile for rapid local/agent rebuilds (~10-15s vs ~2m)
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+opt-level = 2
+strip = "debuginfo"

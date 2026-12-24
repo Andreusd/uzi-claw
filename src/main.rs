@@ -49,6 +49,8 @@ struct Cli {
 enum Commands {
     /// Start the UziClaw daemon (Telegram bot + HTTPS Web UI + UziMesh + Scheduler + Tray)
     Serve,
+    /// Gracefully drain active turns and restart the running UziClaw daemon
+    Reload,
     /// Print the current 6-digit Web UI PIN
     Pin,
     /// Rotate the 6-digit Web UI PIN and revoke all paired devices
@@ -241,6 +243,7 @@ async fn main() -> Result<()> {
 
     match cli.command.unwrap_or(Commands::Serve) {
         Commands::Serve => run_daemon(cfg).await,
+        Commands::Reload => trigger_graceful_reload(&cfg),
         Commands::Pin => {
             let auth = WebAuthManager::load_or_create()?;
             println!("{}", auth.pin());
@@ -662,7 +665,15 @@ async fn run_daemon(cfg: Config) -> Result<()> {
         }
     }
 
+    // Clear any stale graceful-reload flag from a previous run
+    let reload_flag = reload_flag_path(&cfg);
+    let _ = std::fs::remove_file(&reload_flag);
+
     // Start Telegram bot polling
+    let (drain_tx, drain_rx) = tokio::sync::watch::channel(false);
+    let sessions_drain = Arc::clone(&sessions);
+    let mesh_drain = Arc::clone(&mesh);
+
     if let Some(tg) = tg_opt {
         let tg_auth = Arc::new(TelegramAuth::new(cfg.authorized_users_file.clone()));
         let bot_ctx = BotContext {
@@ -674,25 +685,158 @@ async fn run_daemon(cfg: Config) -> Result<()> {
             mesh,
         };
         tokio::spawn(async move {
-            telegram::run_telegram_polling(bot_ctx, tg_auth).await;
+            telegram::run_telegram_polling(bot_ctx, tg_auth, drain_rx).await;
         });
     }
 
-    // Wait for Ctrl+C / SIGTERM
+    // Wait for Ctrl+C / SIGTERM (immediate) or SIGUSR1 / reload flag (graceful drain)
+    let reload_requested = wait_for_shutdown_or_reload(&reload_flag).await?;
+
+    if reload_requested {
+        let _ = std::fs::remove_file(&reload_flag);
+        let _ = drain_tx.send(true);
+        info!("Graceful reload requested: paused Telegram polling, draining active turns/jobs...");
+
+        let drain_start = tokio::time::Instant::now();
+        let max_drain = Duration::from_secs(600);
+        loop {
+            let busy = sessions_drain.any_busy().await || mesh_drain.active_job_count().await > 0;
+            if !busy {
+                // Brief settle window so any final HTTP response flushes cleanly
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let still_busy =
+                    sessions_drain.any_busy().await || mesh_drain.active_job_count().await > 0;
+                if !still_busy {
+                    info!(
+                        "All active turns drained in {:.1}s — exiting cleanly for restart.",
+                        drain_start.elapsed().as_secs_f64()
+                    );
+                    break;
+                }
+            }
+            if drain_start.elapsed() >= max_drain {
+                warn!("Graceful reload drain timed out after 600s — forcing exit.");
+                break;
+            }
+            // Still allow SIGINT/SIGTERM to interrupt drain immediately
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{SignalKind, signal};
+                let mut sigterm = signal(SignalKind::terminate())?;
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        info!("Received SIGINT during drain, exiting immediately.");
+                        break;
+                    }
+                    _ = sigterm.recv() => {
+                        info!("Received SIGTERM during drain, exiting immediately.");
+                        break;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        info!("Received Ctrl+C during drain, exiting immediately.");
+                        break;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn reload_flag_path(cfg: &Config) -> PathBuf {
+    cfg.config_dir.join(".reload_requested")
+}
+
+fn trigger_graceful_reload(cfg: &Config) -> Result<()> {
+    let flag = reload_flag_path(cfg);
+    if let Some(parent) = flag.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&flag, format!("{}\n", chrono::Utc::now().to_rfc3339()))?;
+
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::process::Command::new("systemctl")
+            .args([
+                "--user",
+                "kill",
+                "--kill-who=main",
+                "-s",
+                "USR1",
+                "uziclaw.service",
+            ])
+            .status();
+        if let Ok(s) = status {
+            if s.success() {
+                println!(
+                    "Graceful reload signaled via SIGUSR1 (uziclaw.service will restart once active turns finish)."
+                );
+                return Ok(());
+            }
+        }
+    }
+
+    println!(
+        "Graceful reload requested via {} (daemon will restart once active turns finish).",
+        flag.display()
+    );
+    Ok(())
+}
+
+async fn wait_for_shutdown_or_reload(reload_flag: &std::path::Path) -> Result<bool> {
+    let flag_path = reload_flag.to_path_buf();
+    let poll_flag = async move {
+        loop {
+            if flag_path.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let mut sigterm = signal(SignalKind::terminate())?;
+        let mut sigusr1 = signal(SignalKind::user_defined1())?;
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => info!("Received SIGINT, shutting down UziClaw..."),
-            _ = sigterm.recv() => info!("Received SIGTERM, shutting down UziClaw..."),
+            _ = tokio::signal::ctrl_c() => {
+                info!("Received SIGINT, shutting down UziClaw...");
+                Ok(false)
+            }
+            _ = sigterm.recv() => {
+                info!("Received SIGTERM, shutting down UziClaw...");
+                Ok(false)
+            }
+            _ = sigusr1.recv() => {
+                info!("Received SIGUSR1, initiating graceful reload...");
+                Ok(true)
+            }
+            _ = poll_flag => {
+                info!("Detected reload flag file, initiating graceful reload...");
+                Ok(true)
+            }
         }
     }
     #[cfg(not(unix))]
     {
-        tokio::signal::ctrl_c().await?;
-        info!("Received Ctrl+C, shutting down UziClaw...");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                info!("Received Ctrl+C, shutting down UziClaw...");
+                Ok(false)
+            }
+            _ = poll_flag => {
+                info!("Detected reload flag file, initiating graceful reload...");
+                Ok(true)
+            }
+        }
     }
-
-    Ok(())
 }

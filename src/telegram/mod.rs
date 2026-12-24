@@ -18,7 +18,11 @@ struct MediaGroupBuffer {
     messages: Vec<TgMessage>,
 }
 
-pub async fn run_telegram_polling(ctx: BotContext, auth: Arc<TelegramAuth>) {
+pub async fn run_telegram_polling(
+    ctx: BotContext,
+    auth: Arc<TelegramAuth>,
+    mut drain_rx: tokio::sync::watch::Receiver<bool>,
+) {
     if ctx.cfg.telegram_token.is_empty() {
         warn!("TELEGRAM_TOKEN is empty; Telegram bot polling disabled (Web UI & Mesh remain active).");
         return;
@@ -54,8 +58,26 @@ pub async fn run_telegram_polling(ctx: BotContext, auth: Arc<TelegramAuth>) {
 
     info!("Starting Telegram long-polling loop...");
     loop {
-        match ctx.tg.get_updates(offset, 45).await {
+        if *drain_rx.borrow() {
+            info!("Telegram polling paused for graceful reload.");
+            break;
+        }
+        let poll_res = tokio::select! {
+            _ = drain_rx.changed() => {
+                if *drain_rx.borrow() {
+                    info!("Telegram polling paused for graceful reload.");
+                    break;
+                }
+                continue;
+            }
+            res = ctx.tg.get_updates(offset, 45) => res,
+        };
+        match poll_res {
             Ok(updates) => {
+                if *drain_rx.borrow() {
+                    info!("Graceful reload active; leaving {} update(s) unacknowledged for new instance.", updates.len());
+                    break;
+                }
                 for upd in updates {
                     offset = upd.update_id + 1;
                     let ctx_c = ctx.clone();
@@ -68,7 +90,15 @@ pub async fn run_telegram_polling(ctx: BotContext, auth: Arc<TelegramAuth>) {
             }
             Err(e) => {
                 warn!("Telegram getUpdates error: {e}");
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                tokio::select! {
+                    _ = drain_rx.changed() => {
+                        if *drain_rx.borrow() {
+                            info!("Telegram polling paused for graceful reload.");
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                }
             }
         }
     }
