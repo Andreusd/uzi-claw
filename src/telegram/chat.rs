@@ -28,6 +28,7 @@ pub fn build_prompt_with_context(
     msg: &TgMessage,
     thread_id: Option<i64>,
     harness_id: &str,
+    is_followup: bool,
 ) -> String {
     if !ctx.cfg.inject_telegram_context {
         return raw_prompt.to_string();
@@ -46,6 +47,22 @@ pub fn build_prompt_with_context(
     let tid_flag = thread_id
         .map(|t| format!(" --thread-id {t}"))
         .unwrap_or_default();
+
+    if is_followup {
+        let tid_part = thread_id
+            .map(|t| format!(" thread={t}"))
+            .unwrap_or_default();
+        let node_part = if ctx.mesh.is_enabled() {
+            format!(" node={}", ctx.mesh.node_name())
+        } else {
+            String::new()
+        };
+        return format!(
+            "[Context: TG chat={chat_id}{tid_part} user={user_str}{node_part} harness={harness_id}]\n\n\
+             {raw_prompt}"
+        );
+    }
+
     let mesh_note = if ctx.mesh.is_enabled() {
         format!(
             " You are node '{}' in UziMesh (LAN agent-to-agent network). \
@@ -445,6 +462,7 @@ pub async fn handle_messages(
                 &target_msg,
                 target_thread_id,
                 &st.harness,
+                st.conversation_id.is_some(),
             );
             (
                 false,
