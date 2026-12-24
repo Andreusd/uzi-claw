@@ -161,20 +161,78 @@ pub async fn ask_peer(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    poll_peer_job(
+        &client,
+        &peer.url,
+        peer_name,
+        &job_id,
+        Some(job_val),
+        &cfg.mesh_token,
+        timeout_secs,
+    )
+    .await
+}
+
+pub async fn wait_peer_job(
+    cfg: &Config,
+    peer_name: &str,
+    job_id: &str,
+    timeout_secs: u64,
+) -> Result<Value> {
+    let peers = load_known_peers(cfg);
+    let key = peer_name.trim().to_lowercase();
+    let Some(peer) = peers.get(&key) else {
+        bail!("Peer '{}' not found", peer_name);
+    };
+    let client = Client::new();
+    poll_peer_job(
+        &client,
+        &peer.url,
+        peer_name,
+        job_id,
+        None,
+        &cfg.mesh_token,
+        timeout_secs,
+    )
+    .await
+}
+
+async fn poll_peer_job(
+    client: &Client,
+    base_url: &str,
+    peer_name: &str,
+    job_id: &str,
+    initial_val: Option<Value>,
+    token: &str,
+    timeout_secs: u64,
+) -> Result<Value> {
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let path = format!("/v1/tasks/{job_id}");
+
+    let mut job_val = match initial_val {
+        Some(v) => v,
+        None => {
+            let (st, v) =
+                signed_mesh_request(client, base_url, "GET", &path, None, token, 15).await?;
+            if st >= 400 {
+                bail!("Polling mesh job {job_id} failed with HTTP {st}: {v}");
+            }
+            v
+        }
+    };
 
     while matches!(
         job_val.get("status").and_then(|v| v.as_str()),
         Some("queued" | "running")
     ) {
         if Instant::now() >= deadline {
-            bail!("Timed out waiting for mesh job {job_id} on {peer_name}");
+            bail!(
+                "Timed out waiting for mesh job {job_id} on {peer_name} (resume with: uziclaw mesh wait --to {peer_name} --job-id {job_id})"
+            );
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let path = format!("/v1/tasks/{job_id}");
         let (st, v) =
-            signed_mesh_request(&client, &peer.url, "GET", &path, None, &cfg.mesh_token, 15)
-                .await?;
+            signed_mesh_request(client, base_url, "GET", &path, None, token, 15).await?;
         if st >= 400 {
             bail!("Polling mesh job {job_id} failed with HTTP {st}: {v}");
         }

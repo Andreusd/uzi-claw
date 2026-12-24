@@ -501,22 +501,32 @@ impl MeshService {
         if self.cfg.mesh_notify_telegram {
             if let (Some(tg), Some(chat_id)) = (&self.tg, notify_chat) {
                 if self.cfg.forum_group_id == Some(chat_id) {
-                    let from_abbr = abbreviate_node_name(&from_node, None);
-                    let to_abbr = abbreviate_node_name(
-                        &self.cfg.mesh_node_name,
-                        Some(&self.cfg.topic_name_prefix),
-                    );
-                    let title = format!(
-                        "[{from_abbr}->{to_abbr}] {}",
-                        crate::formatters::truncate_chars(&prompt.replace('\n', " "), 60)
-                    );
-                    if let Ok(topic) = tg
-                        .create_forum_topic(chat_id, &title, Some(FORUM_TOPIC_ICON_AI))
-                        .await
-                    {
-                        notify_tid = Some(topic.message_thread_id);
-                        job_arc.lock().await.forum_topic_id = notify_tid;
-                        let _ = self.sessions.claim_topic(chat_id, topic.message_thread_id).await;
+                    if let Some(existing_cid) = conv_id.as_deref().filter(|s| !s.is_empty()) {
+                        if let Some(existing_tid) =
+                            self.sessions.find_topic_for_conversation(existing_cid).await
+                        {
+                            notify_tid = Some(existing_tid);
+                            job_arc.lock().await.forum_topic_id = notify_tid;
+                        }
+                    }
+                    if notify_tid.is_none() {
+                        let from_abbr = abbreviate_node_name(&from_node, None);
+                        let to_abbr = abbreviate_node_name(
+                            &self.cfg.mesh_node_name,
+                            Some(&self.cfg.topic_name_prefix),
+                        );
+                        let title = format!(
+                            "[{from_abbr}->{to_abbr}] {}",
+                            crate::formatters::truncate_chars(&prompt.replace('\n', " "), 60)
+                        );
+                        if let Ok(topic) = tg
+                            .create_forum_topic(chat_id, &title, Some(FORUM_TOPIC_ICON_AI))
+                            .await
+                        {
+                            notify_tid = Some(topic.message_thread_id);
+                            job_arc.lock().await.forum_topic_id = notify_tid;
+                            let _ = self.sessions.claim_topic(chat_id, topic.message_thread_id).await;
+                        }
                     }
                 }
                 let kb = json!({
@@ -596,10 +606,18 @@ impl MeshService {
             if let Some(first) = chunks.first() {
                 let mut edited = false;
                 if let Some(mid) = status_mid {
-                    edited = tg.safe_edit(chat_id, mid, first, None).await.is_ok();
+                    match tg.safe_edit(chat_id, mid, first, None).await {
+                        Ok(()) => edited = true,
+                        Err(e) => warn!("Mesh job {job_id} safe_edit failed for msg {mid}: {e}"),
+                    }
                 }
                 if !edited {
-                    let _ = tg.safe_send(chat_id, first, notify_tid, None).await;
+                    if let Err(e) = tg.safe_send(chat_id, first, notify_tid, None).await {
+                        warn!("Mesh job {job_id} fallback safe_send failed: {e}");
+                    }
+                    if let Some(mid) = status_mid {
+                        tg.clear_reply_markup(chat_id, mid).await;
+                    }
                 }
                 for chunk in chunks.iter().skip(1) {
                     let _ = tg.safe_send(chat_id, chunk, notify_tid, None).await;

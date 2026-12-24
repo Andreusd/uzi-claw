@@ -67,7 +67,7 @@ pub fn build_prompt_with_context(
         format!(
             " You are node '{}' in UziMesh (LAN agent-to-agent network). \
              To check online peers run 'uziclaw mesh peers'. \
-             To delegate a task to another machine run: 'uziclaw mesh ask --to <peer> --prompt \"<task>\"'.",
+             To delegate a task run 'uziclaw mesh ask --to <peer> --prompt \"<task>\"' (pass '--conversation-id <id>' on follow-ups to reuse the same remote thread/topic, or 'uziclaw mesh wait --to <peer> --job-id <id>' if a poll times out).",
             ctx.mesh.node_name()
         )
     } else {

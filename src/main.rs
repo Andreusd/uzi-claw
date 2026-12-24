@@ -17,7 +17,7 @@ use crate::config::{Config, save_dotenv_bool};
 use crate::db::{ScheduleDb, SessionDb};
 use crate::harness::HarnessRegistry;
 use crate::media::cleanup_old_media;
-use crate::mesh::client::{ask_peer, cancel_peer_job, check_peer_health, load_known_peers};
+use crate::mesh::client::{ask_peer, cancel_peer_job, check_peer_health, load_known_peers, wait_peer_job};
 use crate::mesh::server::MeshService;
 use crate::platform::sleep_inhibitor::SleepInhibitor;
 use crate::scheduler::{SchedulerService, compute_next_run, format_timestamp};
@@ -133,6 +133,15 @@ enum MeshAction {
         cwd: Option<String>,
         #[arg(long)]
         conversation_id: Option<String>,
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+    },
+    /// Resume waiting for an existing remote job on a peer
+    Wait {
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        job_id: String,
         #[arg(long, default_value_t = 300)]
         timeout: u64,
     },
@@ -383,11 +392,16 @@ async fn main() -> Result<()> {
                     timeout,
                 )
                 .await?;
-                if let Some(resp) = res.get("response").and_then(|v| v.as_str()) {
-                    println!("{resp}");
-                } else {
-                    println!("{}", serde_json::to_string_pretty(&res)?);
-                }
+                print_mesh_result(&res)?;
+                Ok(())
+            }
+            MeshAction::Wait {
+                to,
+                job_id,
+                timeout,
+            } => {
+                let res = wait_peer_job(&cfg, &to, &job_id, timeout).await?;
+                print_mesh_result(&res)?;
                 Ok(())
             }
             MeshAction::Cancel { to, job_id } => {
@@ -748,6 +762,23 @@ async fn run_daemon(cfg: Config) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn print_mesh_result(res: &serde_json::Value) -> Result<()> {
+    let job_id = res.get("job_id").and_then(|v| v.as_str()).unwrap_or("");
+    let conv_id = res
+        .get("conversation_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if !job_id.is_empty() || !conv_id.is_empty() {
+        eprintln!("[mesh job_id={job_id} conversation_id={conv_id}]");
+    }
+    if let Some(resp) = res.get("response").and_then(|v| v.as_str()) {
+        println!("{resp}");
+    } else {
+        println!("{}", serde_json::to_string_pretty(res)?);
+    }
     Ok(())
 }
 
