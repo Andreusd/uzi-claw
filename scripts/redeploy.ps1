@@ -172,16 +172,34 @@ try {
 "@
 
 $EncodedHelper = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($HelperScript))
+$HelperArgs = @("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", $EncodedHelper)
+$HelperCmdLine = "powershell.exe " + ($HelperArgs -join " ")
 
 Write-Host "==> Spawning detached graceful reload & swap helper..." -ForegroundColor Cyan
-Start-Process -FilePath "powershell.exe" `
-    -WindowStyle Hidden `
-    -ArgumentList @("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", $EncodedHelper)
+# Prefer WMI/CIM Win32_Process.Create so the helper runs outside any caller Job Object
+# (e.g., agent command runners with KILL_ON_JOB_CLOSE) while staying in Session 1 / WinSta0\Default.
+$HelperPid = $null
+try {
+    $Startup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly
+    $CreateRes = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+        CommandLine               = $HelperCmdLine
+        ProcessStartupInformation = $Startup
+    }
+    if ($CreateRes.ReturnValue -eq 0 -and $CreateRes.ProcessId) {
+        $HelperPid = $CreateRes.ProcessId
+    } else {
+        throw "Win32_Process.Create returned code $($CreateRes.ReturnValue)"
+    }
+} catch {
+    Write-Warning "CIM detached launch unavailable ($_); falling back to Start-Process -WindowStyle Hidden."
+    $Proc = Start-Process -FilePath "powershell.exe" -WindowStyle Hidden -PassThru -ArgumentList $HelperArgs
+    $HelperPid = $Proc.Id
+}
 
 if ($OldPids.Count -gt 0) {
-    Write-Host "==> Graceful reload scheduled for uziclaw.exe PID(s): $($OldPids -join ', ')." -ForegroundColor Green
+    Write-Host "==> Graceful reload scheduled for uziclaw.exe PID(s): $($OldPids -join ', ') (helper PID: $HelperPid)." -ForegroundColor Green
     Write-Host "    Active Telegram turns and UziMesh jobs will finish before swap and relaunch." -ForegroundColor Gray
 } else {
-    Write-Host "==> Swap and launch scheduled (no prior uziclaw.exe running)." -ForegroundColor Green
+    Write-Host "==> Swap and launch scheduled (no prior uziclaw.exe running; helper PID: $HelperPid)." -ForegroundColor Green
 }
 Write-Host "    Helper log: $RedeployLog" -ForegroundColor Gray
