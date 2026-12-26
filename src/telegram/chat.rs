@@ -594,6 +594,38 @@ pub async fn handle_messages(
         return;
     }
 
+    if result.status == "CANCELLED" {
+        ctx.tg
+            .set_message_reaction(chat_id, target_msg.message_id, None)
+            .await;
+        let cancel_text = if result.response.trim().is_empty() {
+            "⏹️ Execução cancelada ou interrompida.".to_string()
+        } else {
+            result.response.clone()
+        };
+        let mut edited = false;
+        if let Some(mid) = status_mid {
+            match ctx.tg.safe_edit(chat_id, mid, &cancel_text, None).await {
+                Ok(()) => edited = true,
+                Err(e) => warn!("Failed to edit status bubble {mid} with cancel text: {e}"),
+            }
+        }
+        if !edited {
+            let send_res = if is_general {
+                ctx.tg.safe_send(chat_id, &cancel_text, target_thread_id, None).await
+            } else {
+                ctx.tg.safe_reply(&target_msg, &cancel_text, None).await
+            };
+            if let Err(e) = send_res {
+                warn!("Failed to deliver cancel notice in chat {chat_id}: {e}");
+            }
+            if let Some(mid) = status_mid {
+                ctx.tg.clear_reply_markup(chat_id, mid).await;
+            }
+        }
+        return;
+    }
+
     ctx.tg
         .set_message_reaction(chat_id, target_msg.message_id, Some("👍"))
         .await;
@@ -762,7 +794,9 @@ pub async fn execute_terminal_command(ctx: &BotContext, msg: &TgMessage, command
         .set_message_reaction(
             msg.chat.id,
             msg.message_id,
-            if res.status == "ERROR" || res.status == "TIMEOUT" {
+            if res.status == "CANCELLED" {
+                None
+            } else if res.status == "ERROR" || res.status == "TIMEOUT" {
                 Some("👎")
             } else {
                 Some("👍")
@@ -823,12 +857,14 @@ pub async fn execute_terminal_command(ctx: &BotContext, msg: &TgMessage, command
                     error!("Failed to send terminal chunk in chat {}: {e}", msg.chat.id);
                 }
             }
-            let done_note = if res.status == "ERROR" || res.status == "TIMEOUT" {
-                "❌ Tarefa finalizada com erro."
-            } else {
-                "✅ Tarefa concluída."
-            };
-            let _ = ctx.tg.safe_send(msg.chat.id, done_note, target_tid, None).await;
+            if res.status != "CANCELLED" {
+                let done_note = if res.status == "ERROR" || res.status == "TIMEOUT" {
+                    "❌ Tarefa finalizada com erro."
+                } else {
+                    "✅ Tarefa concluída."
+                };
+                let _ = ctx.tg.safe_send(msg.chat.id, done_note, target_tid, None).await;
+            }
         }
     }
     info!("Terminal command completed: status={}, exit={}", res.status, res.exit_code);
