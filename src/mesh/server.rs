@@ -529,17 +529,23 @@ impl MeshService {
                         }
                     }
                 }
+                let prompt_msg = format!(
+                    "🕸️ **UziMesh Job `{job_id}`** (de `{from_node}`)\n\n👤 **Prompt:**\n{}",
+                    crate::formatters::truncate_chars(&prompt, 3200)
+                );
+                let _ = tg.safe_send(chat_id, &prompt_msg, notify_tid, None).await;
+
                 let kb = json!({
                     "inline_keyboard": [[{
                         "text": "⏹️ Cancelar Job Mesh",
                         "callback_data": format!("mesh_cancel_job:{job_id}")
                     }]]
                 });
-                let init_msg = format!(
-                    "🕸️ **UziMesh Job `{job_id}`** (de `{from_node}`)\n\n👤 **Prompt:**\n{}\n\n⏳ _Executando..._",
-                    crate::formatters::truncate_chars(&prompt, 600)
-                );
-                if let Ok(sent) = tg.safe_send(chat_id, &init_msg, notify_tid, Some(kb)).await {
+                let status_text = format!("⏳ _Executando UziMesh Job `{job_id}`..._");
+                if let Ok(sent) = tg
+                    .safe_send_silent(chat_id, &status_text, notify_tid, Some(kb))
+                    .await
+                {
                     status_mid = Some(sent.message_id);
                 }
             } else {

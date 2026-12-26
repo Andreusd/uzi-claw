@@ -141,7 +141,7 @@ pub async fn ask_peer(
     }
 
     let body = serde_json::to_vec(&payload)?;
-    let (status, mut job_val) = signed_mesh_request(
+    let (status, job_val) = signed_mesh_request(
         &client,
         &peer.url,
         "POST",
