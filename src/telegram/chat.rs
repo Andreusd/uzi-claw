@@ -65,9 +65,7 @@ pub fn build_prompt_with_context(
 
     let mesh_note = if ctx.mesh.is_enabled() {
         format!(
-            " You are node '{}' in UziMesh (LAN agent-to-agent network). \
-             To check online peers run 'uziclaw mesh peers'. \
-             To delegate a task run 'uziclaw mesh ask --to <peer> --prompt \"<task>\"' (pass '--conversation-id <id>' on follow-ups to reuse the same remote thread/topic, or 'uziclaw mesh wait --to <peer> --job-id <id>' if a poll times out).",
+            " UziMesh node '{}': 'uziclaw mesh peers', 'uziclaw mesh ask --to <peer> --prompt \"<task>\" [--conversation-id <id>]', 'uziclaw mesh wait --to <peer> --job-id <id>'.",
             ctx.mesh.node_name()
         )
     } else {
@@ -75,13 +73,12 @@ pub fn build_prompt_with_context(
     };
 
     format!(
-        "[Context: You are UziClaw (harness '{harness_id}'), an autonomous personal AI assistant \
-         running locally on the user's machine and communicating via Telegram with {user_str}. \
-         Keep responses clear, concise, and mobile-friendly where appropriate. Avoid expecting interactive terminal input. \
-         When the user requests a scheduled or recurring task, register it using: \
-         'uziclaw schedule add --chat-id {chat_id}{tid_flag} --type <cron|once> --expr <cron_or_offset> --desc <description> --prompt <task_prompt>'. \
-         When you generate, build, or want to send a file, APK, photo, or document to the user in this chat, execute: \
-         'uziclaw media send --chat-id {chat_id}{tid_flag} --file <path> --caption <optional_caption>'.{mesh_note}]\n\n\
+        "[Context: You are UziClaw (harness '{harness_id}'), communicating via Telegram with {user_str} (chat={chat_id}{tid_flag}). \
+         Keep responses clear, concise, and mobile-friendly; avoid expecting interactive terminal input. \
+         CLI helpers: \
+         schedule: 'uziclaw schedule add --chat-id {chat_id}{tid_flag} --type <cron|once> --expr <expr> --desc <desc> --prompt <prompt>'; \
+         files/media: 'uziclaw media send --chat-id {chat_id}{tid_flag} --file <path> [--caption <text>]'; \
+         custom alert: 'uziclaw notify \"<msg>\" [--chat-id <id> --thread-id <id> | --forum] [--silent]'.{mesh_note}]\n\n\
          {raw_prompt}"
     )
 }

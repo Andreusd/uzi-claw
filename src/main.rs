@@ -57,6 +57,26 @@ enum Commands {
     RotatePin,
     /// List available AI CLI harnesses and detection status
     Harnesses,
+    /// Send a custom Telegram text message to authorized users or a specific chat/topic
+    Notify {
+        /// Message text to send (supports Markdown; omit when using --stdin)
+        message: Option<String>,
+        /// Target a specific Telegram chat ID (defaults to all numeric IDs in authorized_users.txt)
+        #[arg(long)]
+        chat_id: Option<i64>,
+        /// Optional forum topic/thread ID
+        #[arg(long)]
+        thread_id: Option<i64>,
+        /// Send to the configured FORUM_GROUP_ID instead of private DMs
+        #[arg(long)]
+        forum: bool,
+        /// Send silently without notification sound
+        #[arg(long)]
+        silent: bool,
+        /// Read message text from stdin
+        #[arg(long)]
+        stdin: bool,
+    },
     /// Send a file/photo/audio/video to a Telegram chat or topic
     Media {
         #[command(subcommand)]
@@ -272,6 +292,104 @@ async fn main() -> Result<()> {
                 let def = if h.id == reg.default_id() { " (default)" } else { "" };
                 println!("[{mark}] {:8} {} — {}{def}", h.id, h.display_name, h.bin_path);
             }
+            Ok(())
+        }
+        Commands::Notify {
+            message,
+            chat_id,
+            thread_id,
+            forum,
+            silent,
+            stdin,
+        } => {
+            if cfg.telegram_token.is_empty() {
+                bail!("TELEGRAM_TOKEN is not configured");
+            }
+            let text = if stdin {
+                use std::io::Read;
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                buf
+            } else {
+                match message {
+                    Some(m) => m,
+                    None => bail!("Provide a message argument or pass --stdin"),
+                }
+            };
+            let text = text.trim();
+            if text.is_empty() {
+                bail!("Notification message is empty");
+            }
+
+            let targets: Vec<i64> = if let Some(cid) = chat_id {
+                vec![cid]
+            } else if forum {
+                match cfg.forum_group_id {
+                    Some(fgid) => vec![fgid],
+                    None => bail!("FORUM_GROUP_ID is not configured in .env"),
+                }
+            } else {
+                let auth = TelegramAuth::new(cfg.authorized_users_file.clone());
+                let mut ids = auth.numeric_admin_ids();
+                ids.sort_unstable();
+                ids.dedup();
+                if ids.is_empty() {
+                    if let Some(fgid) = cfg.forum_group_id {
+                        vec![fgid]
+                    } else {
+                        bail!(
+                            "No numeric user IDs found in {} and no --chat-id / FORUM_GROUP_ID set",
+                            cfg.authorized_users_file.display()
+                        );
+                    }
+                } else {
+                    ids
+                }
+            };
+
+            let tg = TelegramClient::new(cfg.telegram_token.clone());
+            let chunks = crate::formatters::split_message(text, crate::formatters::TELEGRAM_MAX_LENGTH);
+            let mut sent_to = Vec::new();
+            let mut errors = Vec::new();
+
+            for cid in targets {
+                let mut last_mid = None;
+                let mut ok = true;
+                for chunk in &chunks {
+                    let res = if silent {
+                        tg.safe_send_silent(cid, chunk, thread_id, None).await
+                    } else {
+                        tg.safe_send(cid, chunk, thread_id, None).await
+                    };
+                    match res {
+                        Ok(m) => last_mid = Some(m.message_id),
+                        Err(e) => {
+                            errors.push(format!("chat {cid}: {e}"));
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    sent_to.push(serde_json::json!({
+                        "chat_id": cid,
+                        "message_id": last_mid,
+                    }));
+                }
+            }
+
+            if sent_to.is_empty() {
+                bail!("Failed to send notification: {}", errors.join("; "));
+            }
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "ok",
+                    "sent_to": sent_to,
+                    "chunks": chunks.len(),
+                    "errors": errors,
+                })
+            );
             Ok(())
         }
         Commands::Media { action } => match action {
