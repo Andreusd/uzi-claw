@@ -9,7 +9,6 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN_DEST="${HOME}/.local/bin/uziclaw"
 ICONS_DEST="${HOME}/.local/share/uziclaw/icons"
-CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/uziclaw"
 SERVICE_SRC="${PROJECT_DIR}/uziclaw.service"
 SERVICE_DEST="${HOME}/.config/systemd/user/uziclaw.service"
 
@@ -52,17 +51,6 @@ mv -f "${BIN_DEST}.new" "$BIN_DEST"
 if [[ -d "${PROJECT_DIR}/icons" ]]; then
   mkdir -p "${ICONS_DEST}"
   cp -f "${PROJECT_DIR}/icons/"uziclaw*.png "${ICONS_DEST}/"
-fi
-
-# One-time migration of legacy repo-local runtime files into ~/.config/uziclaw
-mkdir -p "${CONFIG_DIR}"
-if [[ ! -f "${CONFIG_DIR}/.env" && -f "${PROJECT_DIR}/.env" ]]; then
-  echo "==> Migrating runtime config/data into ${CONFIG_DIR}..."
-  cp -n "${PROJECT_DIR}/.env" "${CONFIG_DIR}/.env"
-  [[ -f "${PROJECT_DIR}/authorized_users.txt" ]] && cp -n "${PROJECT_DIR}/authorized_users.txt" "${CONFIG_DIR}/authorized_users.txt"
-  [[ -f "${PROJECT_DIR}/mesh_peers.json" ]] && cp -n "${PROJECT_DIR}/mesh_peers.json" "${CONFIG_DIR}/mesh_peers.json"
-  [[ -d "${PROJECT_DIR}/data" ]] && cp -rn "${PROJECT_DIR}/data" "${CONFIG_DIR}/"
-  [[ -d "${PROJECT_DIR}/media" ]] && cp -rn "${PROJECT_DIR}/media" "${CONFIG_DIR}/"
 fi
 
 if [[ -f "$SERVICE_SRC" ]]; then

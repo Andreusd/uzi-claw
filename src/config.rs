@@ -102,23 +102,7 @@ impl Config {
                 return p;
             }
         }
-        let cfg_dir = Self::default_config_dir();
-        if cfg_dir.join(".env").exists() || cfg_dir.join("authorized_users.txt").exists() {
-            return cfg_dir;
-        }
-        if let Ok(cwd) = env::current_dir() {
-            if cwd.join(".env").exists() || cwd.join("authorized_users.txt").exists() {
-                return cwd;
-            }
-        }
-        if let Ok(exe) = env::current_exe() {
-            if let Some(parent) = exe.parent() {
-                if parent.join(".env").exists() || parent.join("authorized_users.txt").exists() {
-                    return parent.to_path_buf();
-                }
-            }
-        }
-        cfg_dir
+        Self::default_config_dir()
     }
 
     fn detect_icons_dir(project_root: &Path) -> PathBuf {
@@ -149,15 +133,9 @@ impl Config {
         let project_root = Self::detect_project_root();
         let config_dir = Self::default_config_dir();
 
-        // Load .env from project root first, then fallback to ~/.config/uziclaw/.env
-        let root_env = project_root.join(".env");
-        if root_env.exists() {
-            load_dotenv_file(&root_env);
-        } else {
-            let cfg_env = config_dir.join(".env");
-            if cfg_env.exists() {
-                load_dotenv_file(&cfg_env);
-            }
+        let env_file = project_root.join(".env");
+        if env_file.exists() {
+            load_dotenv_file(&env_file);
         }
 
         let home = Self::home_dir();
