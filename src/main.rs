@@ -62,7 +62,7 @@ enum Commands {
         /// Message text to send (supports Markdown; omit when using --stdin)
         message: Option<String>,
         /// Target a specific Telegram chat ID (defaults to all numeric IDs in authorized_users.txt)
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         chat_id: Option<i64>,
         /// Optional forum topic/thread ID
         #[arg(long)]
@@ -98,7 +98,7 @@ enum Commands {
 enum MediaAction {
     /// Send a file or media to Telegram
     Send {
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         chat_id: i64,
         #[arg(long)]
         thread_id: Option<i64>,
@@ -115,7 +115,7 @@ enum MediaAction {
 enum ScheduleAction {
     /// Register a new scheduled task
     Add {
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         chat_id: i64,
         #[arg(long)]
         thread_id: Option<i64>,
@@ -132,7 +132,7 @@ enum ScheduleAction {
     },
     /// List scheduled tasks
     List {
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         chat_id: Option<i64>,
     },
     /// Cancel a scheduled task by ID
@@ -987,5 +987,89 @@ async fn wait_for_shutdown_or_reload(reload_flag: &std::path::Path) -> Result<bo
                 Ok(true)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_negative_chat_ids_across_all_cli_commands() {
+        let cli = Cli::try_parse_from([
+            "uziclaw",
+            "notify",
+            "--chat-id",
+            "-1004330361961",
+            "--thread-id",
+            "2622",
+            "hello",
+        ])
+        .expect("notify should parse negative chat_id");
+        match cli.command {
+            Some(Commands::Notify {
+                chat_id,
+                thread_id,
+                message,
+                ..
+            }) => {
+                assert_eq!(chat_id, Some(-1004330361961));
+                assert_eq!(thread_id, Some(2622));
+                assert_eq!(message.as_deref(), Some("hello"));
+            }
+            _ => panic!("expected Notify"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "uziclaw",
+            "media",
+            "send",
+            "--chat-id",
+            "-1004330361961",
+            "--file",
+            "/tmp/test.png",
+        ])
+        .expect("media send should parse negative chat_id");
+        match cli.command {
+            Some(Commands::Media {
+                action: MediaAction::Send { chat_id, .. },
+            }) => assert_eq!(chat_id, -1004330361961),
+            _ => panic!("expected Media::Send"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "uziclaw",
+            "schedule",
+            "add",
+            "--chat-id",
+            "-1004330361961",
+            "--expr",
+            "10m",
+            "--desc",
+            "test",
+            "--prompt",
+            "ping",
+        ])
+        .expect("schedule add should parse negative chat_id");
+        match cli.command {
+            Some(Commands::Schedule {
+                action: ScheduleAction::Add { chat_id, .. },
+            }) => assert_eq!(chat_id, -1004330361961),
+            _ => panic!("expected Schedule::Add"),
+        }
+
+        let cli = Cli::try_parse_from(["uziclaw", "schedule", "list", "--chat-id", "-1004330361961"])
+            .expect("schedule list should parse negative chat_id");
+        match cli.command {
+            Some(Commands::Schedule {
+                action: ScheduleAction::List { chat_id },
+            }) => assert_eq!(chat_id, Some(-1004330361961)),
+            _ => panic!("expected Schedule::List"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["uziclaw", "schedule", "list", "--chat-id", "--bad"]).is_err(),
+            "non-numeric flags should still be rejected"
+        );
     }
 }
