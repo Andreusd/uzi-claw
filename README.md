@@ -37,7 +37,7 @@ Single-binary **Rust** bridge connecting **Telegram**, **UziMesh (LAN agent-to-a
 ## Build & Install (Windows)
 
 ```powershell
-cd C:\Users\andre\Andreusd\Projetos\Uzi-Claw\uzi-claw
+cd C:\Users\andre\Andreusd\Projetos\UziClaw
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Autostart -AddFirewallRule -StartNow
 ```
 

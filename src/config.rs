@@ -117,6 +117,7 @@ impl Config {
         let home = Self::home_dir();
         let candidates = [
             home.join("Documents").join("Projects").join("UziClaw"),
+            home.join("Andreusd").join("Projetos").join("UziClaw"),
             home.join("Andreusd").join("Projetos").join("Uzi-Claw").join("uzi-claw"),
             home.join("Andreusd").join("Projetos").join("Uzi-Claw"),
         ];
