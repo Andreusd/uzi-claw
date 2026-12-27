@@ -642,14 +642,6 @@ async fn run_daemon(cfg: Config) -> Result<()> {
                                         .await;
                                     handle_cmd.set_activity(act);
                                 }
-                                TrayCommand::ResetSession => {
-                                    let count = sess_cmd.reset_all_conversations().await;
-                                    info!("Tray reset {count} active conversation(s)");
-                                    let act = sess_cmd
-                                        .tray_activity(mesh_cmd.active_job_count().await)
-                                        .await;
-                                    handle_cmd.set_activity(act);
-                                }
                                 TrayCommand::ToggleWeb => {
                                     let mut guard = web_srv_cmd.lock().await;
                                     let now_enabled = if let Some(h) = guard.take() {
@@ -719,17 +711,22 @@ async fn run_daemon(cfg: Config) -> Result<()> {
 
         #[cfg(target_os = "windows")]
         {
+            let initial_activity = sessions.tray_activity(mesh.active_job_count().await).await;
             match crate::platform::tray_windows::start_tray(
                 cfg.mesh_node_name.clone(),
                 cfg.icons_dir.clone(),
+                env_path.clone(),
                 web_running_initial,
                 web_url.clone(),
                 web_pin.clone(),
+                initial_activity.clone(),
             )
             .await
             {
                 Ok((tray_handle, mut tray_rx)) => {
                     let auth_tray = Arc::clone(&web_auth);
+                    let sess_cmd = Arc::clone(&sessions);
+                    let mesh_cmd = Arc::clone(&mesh);
                     let web_srv_cmd = Arc::clone(&web_server);
                     let web_ctx_cmd = Arc::clone(&web_ctx);
                     let env_cmd = env_path.clone();
@@ -739,6 +736,17 @@ async fn run_daemon(cfg: Config) -> Result<()> {
                         use crate::platform::tray_windows::TrayCommand;
                         while let Some(cmd) = tray_rx.recv().await {
                             match cmd {
+                                TrayCommand::InterruptTask => {
+                                    let sess_count = sess_cmd.interrupt_all_running().await;
+                                    let mesh_count = mesh_cmd.cancel_all_active_jobs().await;
+                                    info!(
+                                        "Tray interrupt completed (sessions={sess_count}, mesh_jobs={mesh_count})"
+                                    );
+                                    let act = sess_cmd
+                                        .tray_activity(mesh_cmd.active_job_count().await)
+                                        .await;
+                                    handle_cmd.set_activity(act);
+                                }
                                 TrayCommand::ToggleWeb => {
                                     let mut guard = web_srv_cmd.lock().await;
                                     let now_enabled = if let Some(h) = guard.take() {
@@ -775,19 +783,33 @@ async fn run_daemon(cfg: Config) -> Result<()> {
                     });
 
                     let sess_tray = Arc::clone(&sessions);
+                    let mesh_tray = Arc::clone(&mesh);
+                    let auth_poll = Arc::clone(&web_auth);
+                    let web_srv_poll = Arc::clone(&web_server);
+                    let url_poll = web_url.clone();
                     tokio::spawn(async move {
-                        use crate::platform::tray_windows::TrayStatus;
-                        let mut last_busy = false;
+                        let mut last_activity = initial_activity;
+                        let mut last_pin = web_pin;
+                        let mut last_web = web_running_initial;
                         loop {
                             tokio::time::sleep(Duration::from_secs(2)).await;
-                            let busy = sess_tray.any_busy().await;
-                            if busy != last_busy {
-                                last_busy = busy;
-                                tray_handle.set_status(if busy {
-                                    TrayStatus::Busy
-                                } else {
-                                    TrayStatus::Idle
-                                });
+                            let current_pin = auth_poll.pin();
+                            let current_web = web_srv_poll.lock().await.is_some();
+                            if current_pin != last_pin || current_web != last_web {
+                                last_pin = current_pin.clone();
+                                last_web = current_web;
+                                tray_handle.set_web_state(
+                                    current_web,
+                                    url_poll.clone(),
+                                    current_pin,
+                                );
+                            }
+                            let act = sess_tray
+                                .tray_activity(mesh_tray.active_job_count().await)
+                                .await;
+                            if act != last_activity {
+                                last_activity = act.clone();
+                                tray_handle.set_activity(act);
                             }
                         }
                     });

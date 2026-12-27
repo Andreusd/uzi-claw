@@ -2,12 +2,13 @@ use crate::config::Config;
 use crate::platform::autostart::{
     is_autostart_enabled, set_autostart_enabled, trigger_service_restart, trigger_service_stop,
 };
+use crate::sessions::TrayActivity;
 use anyhow::{Context, Result, bail};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::mem::size_of;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -55,13 +56,17 @@ const CF_UNICODETEXT: u32 = 13;
 // Menu item IDs
 const ID_HEADER: u32 = 1001;
 const ID_STATUS: u32 = 1002;
+const ID_AUTOPILOT: u32 = 1005;
+const ID_HARNESS: u32 = 1006;
+const ID_INTERRUPT: u32 = 1007;
 const ID_TOGGLE_WEB: u32 = 1009;
 const ID_OPEN_WEB: u32 = 1010;
 const ID_PIN_DISPLAY: u32 = 1011;
 const ID_RESET_PIN: u32 = 1012;
 const ID_VIEW_LOGS: u32 = 1020;
-const ID_AUTOSTART: u32 = 1021;
-const ID_RESTART: u32 = 1022;
+const ID_EDIT_CONFIG: u32 = 1021;
+const ID_AUTOSTART: u32 = 1022;
+const ID_RESTART: u32 = 1023;
 const ID_STOP: u32 = 1030;
 
 #[allow(dead_code)]
@@ -73,14 +78,6 @@ pub enum TrayStatus {
 }
 
 impl TrayStatus {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Idle => "Idle (Ready)",
-            Self::Busy => "Active (Running Task)",
-            Self::Error => "Error",
-        }
-    }
-
     fn status_icon_key(self) -> MenuIconKey {
         match self {
             Self::Idle => MenuIconKey::StatusIdle,
@@ -90,14 +87,17 @@ impl TrayStatus {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
+    InterruptTask,
     ToggleWeb,
     ResetPin,
     Quit,
 }
 
 enum TrayUpdate {
+    Activity(TrayActivity),
+    #[allow(dead_code)]
     Status(TrayStatus),
     WebState { enabled: bool, url: String, pin: String },
     #[allow(dead_code)]
@@ -110,12 +110,17 @@ enum MenuIconKey {
     StatusIdle,
     StatusBusy,
     StatusError,
+    AutopilotOn,
+    AutopilotOff,
+    Harness,
+    Interrupt,
     WebOn,
     WebOff,
     OpenWeb,
     Pin,
     ResetPin,
     Logs,
+    Config,
     AutostartOn,
     AutostartOff,
     Restart,
@@ -206,7 +211,9 @@ impl Drop for TrayIcons {
 
 struct TrayThreadState {
     status: TrayStatus,
+    activity: TrayActivity,
     node_name: String,
+    env_path: PathBuf,
     web_enabled: bool,
     url: String,
     pin: String,
@@ -220,7 +227,11 @@ struct TrayThreadState {
 
 impl TrayThreadState {
     fn tooltip(&self) -> String {
-        format!("UziClaw ({}) — {}", self.node_name, self.status.label())
+        match self.status {
+            TrayStatus::Busy => format!("UziClaw ({}): {}", self.node_name, self.activity.description),
+            TrayStatus::Error => format!("UziClaw ({}): Error", self.node_name),
+            TrayStatus::Idle => format!("UziClaw ({}): Online", self.node_name),
+        }
     }
 }
 
@@ -244,6 +255,12 @@ impl TrayHandle {
         }
     }
 
+    pub fn set_activity(&self, activity: TrayActivity) {
+        let _ = self.update_tx.send(TrayUpdate::Activity(activity));
+        self.wake();
+    }
+
+    #[allow(dead_code)]
     pub fn set_status(&self, status: TrayStatus) {
         let _ = self.update_tx.send(TrayUpdate::Status(status));
         self.wake();
@@ -260,9 +277,11 @@ impl TrayHandle {
 pub async fn start_tray(
     node_name: String,
     _icons_dir: PathBuf,
+    env_path: PathBuf,
     web_enabled: bool,
     url: String,
     pin: String,
+    initial_activity: TrayActivity,
 ) -> Result<(TrayHandle, UnboundedReceiver<TrayCommand>)> {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (update_tx, update_rx) = mpsc::unbounded_channel();
@@ -274,7 +293,17 @@ pub async fn start_tray(
     thread::Builder::new()
         .name("uziclaw-win-tray".to_string())
         .spawn(move || {
-            run_tray_thread(node_name, web_enabled, url, pin, cmd_tx, update_rx, ready_tx);
+            run_tray_thread(
+                node_name,
+                env_path,
+                web_enabled,
+                url,
+                pin,
+                initial_activity,
+                cmd_tx,
+                update_rx,
+                ready_tx,
+            );
         })
         .context("Failed to spawn Windows tray thread")?;
 
@@ -350,11 +379,14 @@ fn enable_windows_dark_menus() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_tray_thread(
     node_name: String,
+    env_path: PathBuf,
     web_enabled: bool,
     url: String,
     pin: String,
+    initial_activity: TrayActivity,
     cmd_tx: UnboundedSender<TrayCommand>,
     update_rx: UnboundedReceiver<TrayUpdate>,
     ready_tx: std::sync::mpsc::SyncSender<Result<isize>>,
@@ -420,8 +452,17 @@ fn run_tray_thread(
 
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr()) };
 
-    let initial_tip = format!("UziClaw ({node_name}) — {}", TrayStatus::Idle.label());
-    let nid = make_nid(hwnd, icons.idle, &initial_tip);
+    let initial_status = if initial_activity.is_running {
+        TrayStatus::Busy
+    } else {
+        TrayStatus::Idle
+    };
+    let initial_tip = match initial_status {
+        TrayStatus::Busy => format!("UziClaw ({node_name}): {}", initial_activity.description),
+        TrayStatus::Error => format!("UziClaw ({node_name}): Error"),
+        TrayStatus::Idle => format!("UziClaw ({node_name}): Online"),
+    };
+    let nid = make_nid(hwnd, icons.for_status(initial_status), &initial_tip);
     if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) } == 0 {
         let err = std::io::Error::last_os_error();
         unsafe { DestroyWindow(hwnd) };
@@ -435,8 +476,10 @@ fn run_tray_thread(
 
     TRAY_STATE.with(|slot| {
         *slot.borrow_mut() = Some(TrayThreadState {
-            status: TrayStatus::Idle,
+            status: initial_status,
+            activity: initial_activity,
             node_name,
+            env_path,
             web_enabled,
             url,
             pin,
@@ -501,19 +544,27 @@ unsafe extern "system" fn tray_wnd_proc(
                 let Some(st) = borrow.as_mut() else {
                     return;
                 };
+                let mut icon_or_tip_changed = false;
                 while let Ok(upd) = st.update_rx.try_recv() {
                     match upd {
+                        TrayUpdate::Activity(act) => {
+                            let new_status = if act.is_running {
+                                TrayStatus::Busy
+                            } else {
+                                TrayStatus::Idle
+                            };
+                            if st.status != new_status
+                                || st.activity.description != act.description
+                            {
+                                icon_or_tip_changed = true;
+                            }
+                            st.status = new_status;
+                            st.activity = act;
+                        }
                         TrayUpdate::Status(new_status) => {
                             if st.status != new_status {
                                 st.status = new_status;
-                                let nid = make_nid(
-                                    hwnd,
-                                    st.icons.for_status(new_status),
-                                    &st.tooltip(),
-                                );
-                                unsafe {
-                                    Shell_NotifyIconW(NIM_MODIFY, &nid);
-                                }
+                                icon_or_tip_changed = true;
                             }
                         }
                         TrayUpdate::WebState { enabled, url, pin } => {
@@ -524,6 +575,12 @@ unsafe extern "system" fn tray_wnd_proc(
                         TrayUpdate::Shutdown => {
                             should_quit = true;
                         }
+                    }
+                }
+                if icon_or_tip_changed {
+                    let nid = make_nid(hwnd, st.icons.for_status(st.status), &st.tooltip());
+                    unsafe {
+                        Shell_NotifyIconW(NIM_MODIFY, &nid);
                     }
                 }
             });
@@ -594,6 +651,173 @@ unsafe fn insert_separator(hmenu: HMENU, pos: u32) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MenuRow {
+    Separator,
+    Item {
+        id: u32,
+        label: String,
+        state: u32,
+        icon: MenuIconKey,
+    },
+}
+
+fn build_menu_rows(
+    status: TrayStatus,
+    activity: &TrayActivity,
+    web_enabled: bool,
+    url: &str,
+    pin: &str,
+    autostart: bool,
+) -> Vec<MenuRow> {
+    let mut rows = Vec::with_capacity(20);
+
+    // 1. Bold header with crab icon (1:1 with Linux tray header)
+    rows.push(MenuRow::Item {
+        id: ID_HEADER,
+        label: "UziClaw - Remote Agent Access".to_string(),
+        state: MFS_ENABLED | MFS_DEFAULT,
+        icon: MenuIconKey::Header,
+    });
+
+    // 2. Status & agent info rows (MFS_ENABLED keeps Win32 menu icons in full color; click is no-op)
+    let status_desc = match status {
+        TrayStatus::Error => "Error",
+        TrayStatus::Busy | TrayStatus::Idle => activity.description.as_str(),
+    };
+    rows.push(MenuRow::Item {
+        id: ID_STATUS,
+        label: format!("Status: {status_desc}"),
+        state: MFS_ENABLED,
+        icon: status.status_icon_key(),
+    });
+
+    if let Some(ap) = activity.autopilot {
+        let ap_text = if ap {
+            "Enabled (auto-run)"
+        } else {
+            "Disabled (ask)"
+        };
+        rows.push(MenuRow::Item {
+            id: ID_AUTOPILOT,
+            label: format!("Autopilot: {ap_text}"),
+            state: MFS_ENABLED,
+            icon: if ap {
+                MenuIconKey::AutopilotOn
+            } else {
+                MenuIconKey::AutopilotOff
+            },
+        });
+    }
+
+    if let Some(harness) = activity.harness.as_deref().filter(|s| !s.is_empty()) {
+        rows.push(MenuRow::Item {
+            id: ID_HARNESS,
+            label: format!("Harness: {harness}"),
+            state: MFS_ENABLED,
+            icon: MenuIconKey::Harness,
+        });
+    }
+
+    // 3. Active task action (only shown while busy)
+    if activity.is_running || status == TrayStatus::Busy {
+        rows.push(MenuRow::Separator);
+        rows.push(MenuRow::Item {
+            id: ID_INTERRUPT,
+            label: "Interrupt Running Task".to_string(),
+            state: MFS_ENABLED,
+            icon: MenuIconKey::Interrupt,
+        });
+    }
+
+    rows.push(MenuRow::Separator);
+
+    // 4. Web UI & Pairing section (Wi-Fi waves toggle + globe Open Web)
+    rows.push(MenuRow::Item {
+        id: ID_TOGGLE_WEB,
+        label: if web_enabled {
+            "Web Interface: ON".to_string()
+        } else {
+            "Web Interface: OFF".to_string()
+        },
+        state: MFS_ENABLED,
+        icon: if web_enabled {
+            MenuIconKey::WebOn
+        } else {
+            MenuIconKey::WebOff
+        },
+    });
+
+    if web_enabled {
+        rows.push(MenuRow::Item {
+            id: ID_OPEN_WEB,
+            label: "Open UziClaw Web".to_string(),
+            state: if url.is_empty() {
+                MFS_DISABLED
+            } else {
+                MFS_ENABLED
+            },
+            icon: MenuIconKey::OpenWeb,
+        });
+
+        if !pin.is_empty() {
+            rows.push(MenuRow::Item {
+                id: ID_PIN_DISPLAY,
+                label: format!("Pairing PIN: {pin} (Copy)"),
+                state: MFS_ENABLED,
+                icon: MenuIconKey::Pin,
+            });
+        }
+
+        rows.push(MenuRow::Item {
+            id: ID_RESET_PIN,
+            label: "Reset Pairing PIN".to_string(),
+            state: MFS_ENABLED,
+            icon: MenuIconKey::ResetPin,
+        });
+    }
+
+    rows.push(MenuRow::Separator);
+
+    // 5. Utility & service actions (1:1 with Linux & UziMouse)
+    rows.push(MenuRow::Item {
+        id: ID_VIEW_LOGS,
+        label: "View Live Logs (Terminal)".to_string(),
+        state: MFS_ENABLED,
+        icon: MenuIconKey::Logs,
+    });
+    rows.push(MenuRow::Item {
+        id: ID_EDIT_CONFIG,
+        label: "Edit Configuration".to_string(),
+        state: MFS_ENABLED,
+        icon: MenuIconKey::Config,
+    });
+    rows.push(MenuRow::Item {
+        id: ID_AUTOSTART,
+        label: "Start with Windows".to_string(),
+        state: MFS_ENABLED,
+        icon: if autostart {
+            MenuIconKey::AutostartOn
+        } else {
+            MenuIconKey::AutostartOff
+        },
+    });
+    rows.push(MenuRow::Item {
+        id: ID_RESTART,
+        label: "Restart Service".to_string(),
+        state: MFS_ENABLED,
+        icon: MenuIconKey::Restart,
+    });
+    rows.push(MenuRow::Item {
+        id: ID_STOP,
+        label: "Stop Service".to_string(),
+        state: MFS_ENABLED,
+        icon: MenuIconKey::Stop,
+    });
+
+    rows
+}
+
 unsafe fn show_context_menu(hwnd: HWND) {
     let hmenu = unsafe { CreatePopupMenu() };
     if hmenu.is_null() {
@@ -607,181 +831,32 @@ unsafe fn show_context_menu(hwnd: HWND) {
         };
         st.autostart = is_autostart_enabled();
 
-        let mut pos = 0u32;
+        let rows = build_menu_rows(
+            st.status,
+            &st.activity,
+            st.web_enabled,
+            &st.url,
+            &st.pin,
+            st.autostart,
+        );
 
-        // 1. Bold header with crab icon
-        let hdr_bmp = st.menu_icons.get(MenuIconKey::Header);
-        unsafe {
-            insert_menu_item(
-                hmenu,
-                pos,
-                ID_HEADER,
-                &format!("UziClaw ({})", st.node_name),
-                MFS_ENABLED | MFS_DEFAULT,
-                hdr_bmp,
-            );
-        }
-        pos += 1;
-
-        // 2. Live status indicator
-        let status_bmp = st.menu_icons.get(st.status.status_icon_key());
-        unsafe {
-            insert_menu_item(
-                hmenu,
-                pos,
-                ID_STATUS,
-                &format!("Status: {}", st.status.label()),
-                MFS_DISABLED,
-                status_bmp,
-            );
-        }
-        pos += 1;
-
-        unsafe {
-            insert_separator(hmenu, pos);
-        }
-        pos += 1;
-
-        // 3. Web Interface live toggle (ON / OFF without restart)
-        let toggle_web_bmp = st.menu_icons.get(if st.web_enabled {
-            MenuIconKey::WebOn
-        } else {
-            MenuIconKey::WebOff
-        });
-        let toggle_web_label = if st.web_enabled {
-            "Web Interface: ON"
-        } else {
-            "Web Interface: OFF"
-        };
-        unsafe {
-            insert_menu_item(
-                hmenu,
-                pos,
-                ID_TOGGLE_WEB,
-                toggle_web_label,
-                MFS_ENABLED,
-                toggle_web_bmp,
-            );
-        }
-        pos += 1;
-
-        if st.web_enabled {
-            // 4. Open UziClaw Web
-            let web_bmp = st.menu_icons.get(MenuIconKey::OpenWeb);
-            unsafe {
-                insert_menu_item(
-                    hmenu,
-                    pos,
-                    ID_OPEN_WEB,
-                    "Open UziClaw Web",
-                    if st.url.is_empty() {
-                        MFS_DISABLED
-                    } else {
-                        MFS_ENABLED
-                    },
-                    web_bmp,
-                );
-            }
-            pos += 1;
-
-            // 5. Pairing PIN (click to copy)
-            if !st.pin.is_empty() {
-                let pin_bmp = st.menu_icons.get(MenuIconKey::Pin);
-                unsafe {
-                    insert_menu_item(
-                        hmenu,
-                        pos,
-                        ID_PIN_DISPLAY,
-                        &format!("Pairing PIN: {} (Copy)", st.pin),
-                        MFS_ENABLED,
-                        pin_bmp,
-                    );
+        for (pos, row) in rows.into_iter().enumerate() {
+            match row {
+                MenuRow::Separator => unsafe {
+                    insert_separator(hmenu, pos as u32);
+                },
+                MenuRow::Item {
+                    id,
+                    label,
+                    state,
+                    icon,
+                } => {
+                    let bmp = st.menu_icons.get(icon);
+                    unsafe {
+                        insert_menu_item(hmenu, pos as u32, id, &label, state, bmp);
+                    }
                 }
-                pos += 1;
             }
-
-            // 6. Reset Pairing PIN
-            let reset_bmp = st.menu_icons.get(MenuIconKey::ResetPin);
-            unsafe {
-                insert_menu_item(
-                    hmenu,
-                    pos,
-                    ID_RESET_PIN,
-                    "Reset Pairing PIN",
-                    MFS_ENABLED,
-                    reset_bmp,
-                );
-            }
-            pos += 1;
-        }
-
-        unsafe {
-            insert_separator(hmenu, pos);
-        }
-        pos += 1;
-
-        // 6. View Live Logs
-        let logs_bmp = st.menu_icons.get(MenuIconKey::Logs);
-        unsafe {
-            insert_menu_item(
-                hmenu,
-                pos,
-                ID_VIEW_LOGS,
-                "View Live Logs",
-                MFS_ENABLED,
-                logs_bmp,
-            );
-        }
-        pos += 1;
-
-        // 7. Start on Login toggle
-        let auto_bmp = st.menu_icons.get(if st.autostart {
-            MenuIconKey::AutostartOn
-        } else {
-            MenuIconKey::AutostartOff
-        });
-        unsafe {
-            insert_menu_item(
-                hmenu,
-                pos,
-                ID_AUTOSTART,
-                "Start on Login",
-                MFS_ENABLED,
-                auto_bmp,
-            );
-        }
-        pos += 1;
-
-        // 8. Restart UziClaw
-        let restart_bmp = st.menu_icons.get(MenuIconKey::Restart);
-        unsafe {
-            insert_menu_item(
-                hmenu,
-                pos,
-                ID_RESTART,
-                "Restart UziClaw",
-                MFS_ENABLED,
-                restart_bmp,
-            );
-        }
-        pos += 1;
-
-        unsafe {
-            insert_separator(hmenu, pos);
-        }
-        pos += 1;
-
-        // 9. Shutdown UziClaw
-        let stop_bmp = st.menu_icons.get(MenuIconKey::Stop);
-        unsafe {
-            insert_menu_item(
-                hmenu,
-                pos,
-                ID_STOP,
-                "Shutdown UziClaw",
-                MFS_ENABLED,
-                stop_bmp,
-            );
         }
     });
 
@@ -805,7 +880,20 @@ unsafe fn show_context_menu(hwnd: HWND) {
 
 fn handle_menu_command(hwnd: HWND, id: u32) {
     match id {
-        ID_HEADER | ID_OPEN_WEB => {
+        ID_HEADER => {
+            let (web_enabled, url) = TRAY_STATE.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .map(|st| (st.web_enabled, st.url.clone()))
+                    .unwrap_or((false, String::new()))
+            });
+            if web_enabled && !url.is_empty() {
+                open_url(&url);
+            } else {
+                open_live_logs();
+            }
+        }
+        ID_OPEN_WEB => {
             let url = TRAY_STATE.with(|slot| {
                 slot.borrow()
                     .as_ref()
@@ -817,7 +905,16 @@ fn handle_menu_command(hwnd: HWND, id: u32) {
                 open_url(&url);
             }
         }
+        ID_INTERRUPT => {
+            info!("Tray clicked: Interrupt Running Task");
+            TRAY_STATE.with(|slot| {
+                if let Some(st) = slot.borrow().as_ref() {
+                    let _ = st.cmd_tx.send(TrayCommand::InterruptTask);
+                }
+            });
+        }
         ID_TOGGLE_WEB => {
+            info!("Tray clicked: Toggle Web Interface");
             TRAY_STATE.with(|slot| {
                 if let Some(st) = slot.borrow().as_ref() {
                     let _ = st.cmd_tx.send(TrayCommand::ToggleWeb);
@@ -833,9 +930,9 @@ fn handle_menu_command(hwnd: HWND, id: u32) {
             });
             if !pin.is_empty() {
                 if copy_to_clipboard(&pin) {
-                    info!("Copied UziClaw Web UI PIN to clipboard");
+                    info!("Copied UziClaw Pairing PIN to clipboard");
                 } else {
-                    warn!("Failed to copy UziClaw Web UI PIN to clipboard");
+                    warn!("Failed to copy UziClaw Pairing PIN to clipboard");
                 }
             }
         }
@@ -847,12 +944,25 @@ fn handle_menu_command(hwnd: HWND, id: u32) {
             });
         }
         ID_VIEW_LOGS => {
+            info!("Tray clicked: View Live Logs (Terminal)");
             open_live_logs();
+        }
+        ID_EDIT_CONFIG => {
+            info!("Tray clicked: Edit Configuration (.env)");
+            let env_path = TRAY_STATE.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .map(|st| st.env_path.clone())
+            });
+            if let Some(path) = env_path {
+                open_config_file(&path);
+            }
         }
         ID_AUTOSTART => {
             TRAY_STATE.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
                     let target = !st.autostart;
+                    info!("Tray clicked: Toggle Start with Windows -> {target}");
                     if let Ok(true) = set_autostart_enabled(target) {
                         st.autostart = is_autostart_enabled();
                     }
@@ -860,10 +970,12 @@ fn handle_menu_command(hwnd: HWND, id: u32) {
             });
         }
         ID_RESTART => {
+            info!("Tray clicked: Restart Service");
             remove_tray_icon(hwnd);
             trigger_service_restart();
         }
         ID_STOP => {
+            info!("Tray clicked: Stop Service");
             remove_tray_icon(hwnd);
             TRAY_STATE.with(|slot| {
                 if let Some(st) = slot.borrow().as_ref() {
@@ -873,6 +985,34 @@ fn handle_menu_command(hwnd: HWND, id: u32) {
             trigger_service_stop();
         }
         _ => {}
+    }
+}
+
+fn open_config_file(env_path: &Path) {
+    if !env_path.exists() {
+        warn!("Config file not found at {}", env_path.display());
+        return;
+    }
+    let path_w = to_wide(&env_path.to_string_lossy());
+    let verb_w = to_wide("open");
+    let res = unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            verb_w.as_ptr(),
+            path_w.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (res as usize) <= 32 {
+        // Fallback to Notepad if no .env file association is registered
+        if let Err(err) = std::process::Command::new("notepad.exe")
+            .arg(env_path)
+            .spawn()
+        {
+            warn!("Failed to open config file in Notepad: {err}");
+        }
     }
 }
 
@@ -1250,39 +1390,86 @@ fn render_menu_icon_rgba(key: MenuIconKey, target_size: i32) -> Vec<u8> {
             c.fill_circle(cx, cy, sf * 0.36, [239, 68, 68, 85]);
             c.fill_circle(cx, cy, sf * 0.25, [239, 68, 68, 255]);
         }
-        MenuIconKey::WebOn => {
-            // Vivid green badge with checkmark
+        MenuIconKey::AutopilotOn => {
+            // Emerald robot badge
             c.fill_rounded_rect(
                 pad,
-                pad,
-                sf - 2.0 * pad,
-                sf - 2.0 * pad,
                 sf * 0.22,
+                sf - 2.0 * pad,
+                sf * 0.64,
+                sf * 0.18,
                 [34, 197, 94, 255],
             );
-            let cw = (sf * 0.11).max(3.5);
-            c.draw_capsule(sf * 0.27, sf * 0.53, sf * 0.43, sf * 0.69, cw, WHITE);
-            c.draw_capsule(sf * 0.43, sf * 0.69, sf * 0.74, sf * 0.34, cw, WHITE);
+            c.draw_capsule(cx, sf * 0.10, cx, sf * 0.24, sf * 0.07, [34, 197, 94, 255]);
+            c.fill_circle(sf * 0.36, sf * 0.52, sf * 0.085, WHITE);
+            c.fill_circle(sf * 0.64, sf * 0.52, sf * 0.085, WHITE);
+            c.draw_capsule(sf * 0.38, sf * 0.70, sf * 0.62, sf * 0.70, sf * 0.065, WHITE);
+        }
+        MenuIconKey::AutopilotOff => {
+            // Muted slate robot outline badge
+            let slate = [148, 163, 184, 235];
+            c.stroke_rounded_rect(
+                pad,
+                sf * 0.22,
+                sf - 2.0 * pad,
+                sf * 0.64,
+                sf * 0.18,
+                (sf * 0.075).max(3.0),
+                slate,
+            );
+            c.draw_capsule(cx, sf * 0.10, cx, sf * 0.24, sf * 0.07, slate);
+            c.fill_circle(sf * 0.36, sf * 0.52, sf * 0.075, slate);
+            c.fill_circle(sf * 0.64, sf * 0.52, sf * 0.075, slate);
+        }
+        MenuIconKey::Harness => {
+            // Vivid violet AI chip badge
+            let violet = [139, 92, 246, 255];
+            c.fill_rounded_rect(
+                sf * 0.16,
+                sf * 0.16,
+                sf * 0.68,
+                sf * 0.68,
+                sf * 0.16,
+                violet,
+            );
+            let pw = (sf * 0.065).max(2.6);
+            for offset in [0.36f32, 0.64f32] {
+                c.draw_capsule(sf * offset, sf * 0.07, sf * offset, sf * 0.17, pw, violet);
+                c.draw_capsule(sf * offset, sf * 0.83, sf * offset, sf * 0.93, pw, violet);
+                c.draw_capsule(sf * 0.07, sf * offset, sf * 0.17, sf * offset, pw, violet);
+                c.draw_capsule(sf * 0.83, sf * offset, sf * 0.93, sf * offset, pw, violet);
+            }
+            c.fill_rounded_rect(sf * 0.34, sf * 0.34, sf * 0.32, sf * 0.32, sf * 0.07, WHITE);
+        }
+        MenuIconKey::Interrupt => {
+            // Vibrant red circle with crisp white stop square
+            c.fill_circle(cx, cy, sf * 0.40, [239, 68, 68, 255]);
+            c.fill_rounded_rect(sf * 0.33, sf * 0.33, sf * 0.34, sf * 0.34, sf * 0.06, WHITE);
+        }
+        MenuIconKey::WebOn => {
+            // Vivid sky-blue circle with crisp white Wi-Fi signal waves (matches UziMouse)
+            c.fill_circle(cx, cy, sf * 0.41, [14, 165, 233, 255]);
+            let wy = sf * 0.67;
+            c.fill_circle(cx, wy, sf * 0.065, WHITE);
+            c.stroke_arc(cx, wy, sf * 0.17, sf * 0.065, 225.0, 315.0, WHITE);
+            c.stroke_arc(cx, wy, sf * 0.30, sf * 0.065, 225.0, 315.0, WHITE);
         }
         MenuIconKey::WebOff => {
-            // Muted slate outline badge
-            c.fill_rounded_rect(
-                pad,
-                pad,
-                sf - 2.0 * pad,
-                sf - 2.0 * pad,
-                sf * 0.22,
-                [148, 163, 184, 30],
-            );
+            // Muted slate ring with subtle Wi-Fi signal (matches UziMouse)
+            let slate = [148, 163, 184, 235];
             c.stroke_rounded_rect(
                 pad,
                 pad,
                 sf - 2.0 * pad,
                 sf - 2.0 * pad,
-                sf * 0.22,
-                (sf * 0.08).max(3.0),
-                [148, 163, 184, 225],
+                sf * 0.40,
+                sf * 0.075,
+                slate,
             );
+            let wy = sf * 0.66;
+            c.fill_circle(cx, wy, sf * 0.055, slate);
+            c.stroke_arc(cx, wy, sf * 0.16, sf * 0.06, 225.0, 315.0, slate);
+            c.stroke_arc(cx, wy, sf * 0.27, sf * 0.06, 225.0, 315.0, slate);
         }
         MenuIconKey::OpenWeb => {
             // Vivid sky-blue globe with meridians
@@ -1333,6 +1520,24 @@ fn render_menu_icon_rgba(key: MenuIconKey, target_size: i32) -> Vec<u8> {
             c.draw_capsule(sf * 0.27, sf * 0.36, sf * 0.44, sf * 0.50, lw, WHITE);
             c.draw_capsule(sf * 0.44, sf * 0.50, sf * 0.27, sf * 0.64, lw, WHITE);
             c.draw_capsule(sf * 0.52, sf * 0.64, sf * 0.74, sf * 0.64, lw, WHITE);
+        }
+        MenuIconKey::Config => {
+            // Vivid orange rounded square with white sliders (matches UziMouse)
+            c.fill_rounded_rect(
+                pad,
+                pad,
+                sf - 2.0 * pad,
+                sf - 2.0 * pad,
+                sf * 0.20,
+                [249, 115, 22, 255],
+            );
+            let lw = (sf * 0.07).max(2.8);
+            let track = [255, 255, 255, 220];
+            for (yf, kf) in [(0.35f32, 0.40f32), (0.65f32, 0.62f32)] {
+                let y = sf * yf;
+                c.draw_capsule(sf * 0.26, y, sf * 0.74, y, lw, track);
+                c.fill_circle(sf * kf, y, sf * 0.095, WHITE);
+            }
         }
         MenuIconKey::AutostartOn => {
             c.fill_rounded_rect(
@@ -1581,5 +1786,90 @@ mod tests {
         assert!(!icons.idle.is_null());
         assert!(!icons.busy.is_null());
         assert!(!icons.error.is_null());
+    }
+
+    #[test]
+    fn menu_matches_linux_standard_when_idle_and_busy() {
+        let act = TrayActivity {
+            is_running: false,
+            description: "Online (Idle)".to_string(),
+            conversation_id: Some("0273b181-df2d-4752-a532-433ce27d365f".to_string()),
+            cwd: Some(r"C:\Users\andre\Andreusd\Projetos\Uzi-Claw".to_string()),
+            autopilot: Some(true),
+            harness: Some("agy".to_string()),
+        };
+        let rows = build_menu_rows(
+            TrayStatus::Idle,
+            &act,
+            true,
+            "https://192.168.0.30:8005",
+            "821957",
+            true,
+        );
+
+        let has_item = |target_id: u32, expected_label: &str| {
+            rows.iter().any(|r| {
+                matches!(r, MenuRow::Item { id, label, .. } if *id == target_id && label == expected_label)
+            })
+        };
+
+        assert!(has_item(ID_HEADER, "UziClaw - Remote Agent Access"));
+        assert!(has_item(ID_STATUS, "Status: Online (Idle)"));
+        assert!(has_item(ID_AUTOPILOT, "Autopilot: Enabled (auto-run)"));
+        assert!(has_item(ID_HARNESS, "Harness: agy"));
+        assert!(!rows.iter().any(|r| matches!(r, MenuRow::Item { id, .. } if *id == ID_INTERRUPT)));
+        assert!(has_item(ID_TOGGLE_WEB, "Web Interface: ON"));
+        assert!(has_item(ID_OPEN_WEB, "Open UziClaw Web"));
+        assert!(has_item(ID_PIN_DISPLAY, "Pairing PIN: 821957 (Copy)"));
+        assert!(has_item(ID_RESET_PIN, "Reset Pairing PIN"));
+        assert!(has_item(ID_VIEW_LOGS, "View Live Logs (Terminal)"));
+        assert!(has_item(ID_EDIT_CONFIG, "Edit Configuration"));
+        assert!(has_item(ID_AUTOSTART, "Start with Windows"));
+        assert!(has_item(ID_RESTART, "Restart Service"));
+        assert!(has_item(ID_STOP, "Stop Service"));
+
+        // Info rows use MFS_ENABLED so Win32 renders their custom colored icons without graying them out
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            MenuRow::Item { id, state, .. } if *id == ID_STATUS && *state == MFS_ENABLED
+        )));
+
+        // When Web Interface is OFF, web sub-items are hidden
+        let rows_off = build_menu_rows(
+            TrayStatus::Idle,
+            &act,
+            false,
+            "https://192.168.0.30:8005",
+            "821957",
+            false,
+        );
+        assert!(rows_off.iter().any(|r| matches!(
+            r,
+            MenuRow::Item { id, label, icon, .. }
+            if *id == ID_TOGGLE_WEB && label == "Web Interface: OFF" && *icon == MenuIconKey::WebOff
+        )));
+        assert!(!rows_off.iter().any(|r| matches!(r, MenuRow::Item { id, .. } if *id == ID_OPEN_WEB)));
+        assert!(!rows_off.iter().any(|r| matches!(r, MenuRow::Item { id, .. } if *id == ID_PIN_DISPLAY)));
+        assert!(!rows_off.iter().any(|r| matches!(r, MenuRow::Item { id, .. } if *id == ID_RESET_PIN)));
+
+        // When busy, Interrupt Running Task appears
+        let busy_act = TrayActivity {
+            is_running: true,
+            description: "Processing Agent Turn (agy)...".to_string(),
+            ..act
+        };
+        let rows_busy = build_menu_rows(
+            TrayStatus::Busy,
+            &busy_act,
+            true,
+            "https://192.168.0.30:8005",
+            "821957",
+            true,
+        );
+        assert!(rows_busy.iter().any(|r| matches!(
+            r,
+            MenuRow::Item { id, label, .. }
+            if *id == ID_INTERRUPT && label == "Interrupt Running Task"
+        )));
     }
 }

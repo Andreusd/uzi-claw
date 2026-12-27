@@ -22,8 +22,6 @@ const MENU_PATH: &str = "/MenuBar";
 // Fixed non-overlapping DBusMenu item IDs (prevents GNOME AppIndicator separator collisions)
 const ID_HEADER: i32 = 10;
 const ID_STATUS: i32 = 11;
-const ID_CHAT: i32 = 12;
-const ID_DIR: i32 = 13;
 const ID_AUTOPILOT: i32 = 14;
 const ID_HARNESS: i32 = 15;
 const ID_SEP_TOP: i32 = 20;
@@ -33,7 +31,6 @@ const ID_PIN: i32 = 31;
 const ID_RESET_PIN: i32 = 32;
 const ID_SEP_WEB: i32 = 40;
 const ID_INTERRUPT: i32 = 50;
-const ID_RESET: i32 = 51;
 const ID_SEP_ACTIONS: i32 = 60;
 const ID_VIEW_LOGS: i32 = 70;
 const ID_EDIT_CONFIG: i32 = 71;
@@ -62,7 +59,6 @@ impl TrayStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
     InterruptTask,
-    ResetSession,
     ToggleWeb,
     ResetPin,
     Quit,
@@ -197,37 +193,6 @@ fn build_menu_specs(
         None,
     );
 
-    if let Some(cid) = activity.conversation_id.as_deref().filter(|s| !s.is_empty()) {
-        let preview = if cid.chars().count() > 10 {
-            let short: String = cid.chars().take(8).collect();
-            format!("{short}...")
-        } else {
-            cid.to_string()
-        };
-        push_item(
-            &mut items,
-            ID_CHAT,
-            format!("    💬 Chat: {preview}"),
-            false,
-            None,
-        );
-    }
-
-    if let Some(cwd) = activity.cwd.as_deref().filter(|s| !s.is_empty()) {
-        let cwd_name = Path::new(cwd)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(cwd);
-        push_item(
-            &mut items,
-            ID_DIR,
-            format!("    📁 Dir: {cwd_name}"),
-            false,
-            None,
-        );
-    }
-
     if let Some(ap) = activity.autopilot {
         let ap_text = if ap {
             "Enabled (auto-run)"
@@ -253,10 +218,9 @@ fn build_menu_specs(
         );
     }
 
-    push_sep(&mut items, ID_SEP_TOP);
-
-    // 3. Session actions
+    // 3. Active task action (only shown while busy)
     if activity.is_running || status == TrayStatus::Busy {
+        push_sep(&mut items, ID_SEP_TOP);
         push_item(
             &mut items,
             ID_INTERRUPT,
@@ -265,13 +229,6 @@ fn build_menu_specs(
             None,
         );
     }
-    push_item(
-        &mut items,
-        ID_RESET,
-        "🆕 Start Fresh Conversation".to_string(),
-        true,
-        None,
-    );
 
     push_sep(&mut items, ID_SEP_WEB);
 
@@ -689,10 +646,6 @@ impl DBusMenu {
                 info!("Tray clicked: Interrupt Running Task");
                 let _ = cmd_tx.send(TrayCommand::InterruptTask);
             }
-            ID_RESET => {
-                info!("Tray clicked: Start Fresh Conversation");
-                let _ = cmd_tx.send(TrayCommand::ResetSession);
-            }
             ID_VIEW_LOGS => {
                 info!("Tray clicked: View Live Logs (Terminal)");
                 open_terminal_logs();
@@ -947,11 +900,9 @@ mod tests {
             assert!(seen.insert(it.id), "duplicate menu id {}", it.id);
         }
 
-        // Restored header, status details, Web UI, session & utility items
+        // Header, status details, Web UI & utility items
         assert!(items.iter().any(|i| i.id == ID_HEADER && i.label.contains("🦀")));
         assert!(items.iter().any(|i| i.id == ID_STATUS && i.label.contains("🟢 Status: Online (Idle)")));
-        assert!(items.iter().any(|i| i.id == ID_CHAT && i.label.contains("💬 Chat: 0273b181...")));
-        assert!(items.iter().any(|i| i.id == ID_DIR && i.label.contains("📁 Dir: UziClaw")));
         assert!(items.iter().any(|i| i.id == ID_AUTOPILOT && i.label.contains("🤖 Autopilot: Enabled")));
         assert!(items.iter().any(|i| i.id == ID_HARNESS && i.label.contains("🧠 Harness: agy")));
         assert!(items.iter().any(|i| i.id == ID_TOGGLE_WEB && i.label == "🌐 Web Interface" && i.toggle_checked == Some(true)));
@@ -959,7 +910,6 @@ mod tests {
         assert!(items.iter().any(|i| i.id == ID_PIN && i.label == "🔑 Pairing PIN: 821957 (Copy)" && i.enabled));
         assert!(items.iter().any(|i| i.id == ID_RESET_PIN && i.label == "♻️ Reset Pairing PIN"));
         assert!(!items.iter().any(|i| i.id == ID_INTERRUPT));
-        assert!(items.iter().any(|i| i.id == ID_RESET && i.label.contains("🆕 Start Fresh Conversation")));
         assert!(items.iter().any(|i| i.id == ID_VIEW_LOGS && i.label == "📋 View Live Logs (Terminal)"));
         assert!(items.iter().any(|i| i.id == ID_EDIT_CONFIG && i.label == "⚙️ Edit Configuration"));
         assert!(items.iter().any(|i| i.id == ID_AUTOSTART && i.label == "🚀 Start with Linux" && i.toggle_checked == Some(true)));
