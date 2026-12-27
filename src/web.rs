@@ -76,8 +76,10 @@ impl WebContext {
 
     pub fn url(&self) -> String {
         let scheme = if self.cfg.web_tls { "https" } else { "http" };
-        let ip = detect_lan_ip().unwrap_or_else(|| "127.0.0.1".to_string());
-        format!("{scheme}://{ip}:{}", self.cfg.web_port)
+        let host = crate::tls::mdns_host()
+            .or_else(detect_lan_ip)
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        format!("{scheme}://{host}:{}", self.cfg.web_port)
     }
 
     fn check_auth(&self, headers: &HeaderMap, query_token: Option<&str>) -> bool {

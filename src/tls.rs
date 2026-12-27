@@ -44,6 +44,22 @@ pub fn detect_lan_ip() -> Option<String> {
     }
 }
 
+/// Returns the lowercase mDNS hostname (`<hostname>.local`) when a real hostname is configured,
+/// providing a stable LAN URL that survives DHCP IP changes and matches our TLS certificate SANs.
+pub fn mdns_host() -> Option<String> {
+    let raw = local_hostname();
+    let trimmed = raw.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(".local") {
+        Some(lower)
+    } else {
+        Some(format!("{lower}.local"))
+    }
+}
+
 pub fn load_or_generate_tls_config() -> Result<Arc<ServerConfig>> {
     let dir = tls_dir();
     let cert_path = dir.join("cert.pem");
