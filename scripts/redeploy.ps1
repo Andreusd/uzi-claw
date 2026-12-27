@@ -82,6 +82,27 @@ if (-not (Test-Path $LauncherSrc)) {
 Write-Host "==> Staging binaries to $InstallDir (*.exe.new)..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+
+# One-time migration of legacy repo-local runtime files into %APPDATA%\uziclaw
+if ((-not (Test-Path (Join-Path $LogDir ".env"))) -and (Test-Path (Join-Path $ProjectDir ".env"))) {
+    Write-Host "==> Migrating runtime config/data into $LogDir..." -ForegroundColor Cyan
+    Copy-Item -Path (Join-Path $ProjectDir ".env") -Destination (Join-Path $LogDir ".env")
+    foreach ($f in @("authorized_users.txt", "mesh_peers.json")) {
+        $srcFile = Join-Path $ProjectDir $f
+        $dstFile = Join-Path $LogDir $f
+        if ((Test-Path $srcFile) -and (-not (Test-Path $dstFile))) {
+            Copy-Item -Path $srcFile -Destination $dstFile
+        }
+    }
+    foreach ($d in @("data", "media")) {
+        $srcDir = Join-Path $ProjectDir $d
+        $dstDir = Join-Path $LogDir $d
+        if ((Test-Path $srcDir) -and (-not (Test-Path $dstDir))) {
+            Copy-Item -Recurse -Path $srcDir -Destination $dstDir
+        }
+    }
+}
+
 Copy-Item -Force $BinSrc $BinNew
 Copy-Item -Force $LauncherSrc $LauncherNew
 

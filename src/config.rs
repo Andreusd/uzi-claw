@@ -102,6 +102,10 @@ impl Config {
                 return p;
             }
         }
+        let cfg_dir = Self::default_config_dir();
+        if cfg_dir.join(".env").exists() || cfg_dir.join("authorized_users.txt").exists() {
+            return cfg_dir;
+        }
         if let Ok(cwd) = env::current_dir() {
             if cwd.join(".env").exists() || cwd.join("authorized_users.txt").exists() {
                 return cwd;
@@ -114,19 +118,31 @@ impl Config {
                 }
             }
         }
-        let home = Self::home_dir();
-        let candidates = [
-            home.join("Documents").join("Projects").join("UziClaw"),
-            home.join("Andreusd").join("Projetos").join("UziClaw"),
-            home.join("Andreusd").join("Projetos").join("Uzi-Claw").join("uzi-claw"),
-            home.join("Andreusd").join("Projetos").join("Uzi-Claw"),
-        ];
-        for c in candidates {
-            if c.join(".env").exists() || c.join("authorized_users.txt").exists() {
-                return c;
+        cfg_dir
+    }
+
+    fn detect_icons_dir(project_root: &Path) -> PathBuf {
+        let installed = Self::home_dir()
+            .join(".local")
+            .join("share")
+            .join("uziclaw")
+            .join("icons");
+        if installed.join("uziclaw.png").exists() {
+            return installed;
+        }
+        let in_root = project_root.join("icons");
+        if in_root.join("uziclaw.png").exists() {
+            return in_root;
+        }
+        if let Ok(exe) = env::current_exe() {
+            for anc in exe.ancestors().skip(1).take(4) {
+                let candidate = anc.join("icons");
+                if candidate.join("uziclaw.png").exists() {
+                    return candidate;
+                }
             }
         }
-        env::current_dir().unwrap_or_else(|_| Self::default_config_dir())
+        installed
     }
 
     pub fn load() -> Self {
@@ -199,7 +215,7 @@ impl Config {
 
         let media_dir = project_root.join("media");
         let _ = std::fs::create_dir_all(&media_dir);
-        let icons_dir = project_root.join("icons");
+        let icons_dir = Self::detect_icons_dir(&project_root);
         let authorized_users_file = project_root.join("authorized_users.txt");
         let data_dir = project_root.join("data");
         let _ = std::fs::create_dir_all(&data_dir);

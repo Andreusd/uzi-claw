@@ -5,13 +5,12 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/Documents/Projects/UziClaw
+WorkingDirectory=%h
 ExecStart=%h/.local/bin/uziclaw serve
 ExecReload=/bin/kill -USR1 $MAINPID
 Restart=always
 RestartSec=1s
 Environment=RUST_LOG=info
-Environment=UZICLAW_HOME=%h/Documents/Projects/UziClaw
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=SSH_AUTH_SOCK=%t/gcr/ssh
 Environment=GIT_TERMINAL_PROMPT=0
