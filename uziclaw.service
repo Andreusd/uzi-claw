@@ -1,5 +1,6 @@
 [Unit]
 Description=UziClaw Multi-Harness AI Bridge, UziMesh & Web UI (Rust)
+PartOf=graphical-session.target
 After=network-online.target graphical-session.target
 Wants=network-online.target
 
@@ -17,4 +18,4 @@ Environment=GIT_TERMINAL_PROMPT=0
 PassEnvironment=SSH_AUTH_SOCK
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target
