@@ -881,7 +881,7 @@ mod tests {
             is_running: false,
             description: "Online (Idle)".to_string(),
             conversation_id: Some("0273b181-df2d-4752-a532-433ce27d365f".to_string()),
-            cwd: Some("/home/andreusd/Documents/Projects/UziClaw".to_string()),
+            cwd: Some("/tmp/example-workspace".to_string()),
             autopilot: Some(true),
             harness: Some("agy".to_string()),
         };
