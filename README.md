@@ -37,7 +37,7 @@ Single-binary **Rust** bridge connecting **Telegram**, **UziMesh (LAN agent-to-a
 ## Build & Install (Windows)
 
 ```powershell
-cd C:\Users\andre\Andreusd\Projetos\UziClaw
+cd C:\Users\andre\Andreusd\Projetos\UziClaw\uzi-claw
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Autostart -AddFirewallRule -StartNow
 ```
 
@@ -46,7 +46,7 @@ Installs `uziclaw.exe` (CLI + daemon) and `uziclaww.exe` (silent zero-console ba
 ## Build & Install (Linux)
 
 ```bash
-cd ~/Documents/Projects/UziClaw
+cd ~/Documents/Projects/UziClaw/uzi-claw
 chmod +x scripts/install.sh
 ./scripts/install.sh
 ```
