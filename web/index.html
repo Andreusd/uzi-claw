@@ -391,7 +391,15 @@
         <div class="card">
           <div class="card-hdr">
             <div class="card-title">⏰ Scheduled Tasks</div>
-            <button class="pill-btn" id="btnRefreshSched">↻ Refresh</button>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <select id="schedStatusFilter" style="padding:5px 8px;font-size:12px;">
+                <option value="active" selected>Active</option>
+                <option value="completed">Completed</option>
+                <option value="cancelled">Cancelled</option>
+                <option value="all">All</option>
+              </select>
+              <button class="pill-btn" id="btnRefreshSched">↻ Refresh</button>
+            </div>
           </div>
           <div id="schedulesList" style="display:flex;flex-direction:column;gap:7px;"></div>
         </div>
@@ -834,27 +842,33 @@
     };
 
     async function loadSchedules() {
-      const d = await api('/api/schedules');
-      const active = (d.schedules || []).filter(s => s.status === 'active');
-      $('schedulesList').innerHTML = active.length ? active.map(s => {
-        const nextStr = s.next_run > 0 ? ` · Next: ${new Date(s.next_run * 1000).toLocaleString()}` : '';
+      const filter = $('schedStatusFilter')?.value || 'active';
+      const url = filter === 'active' ? '/api/schedules' : '/api/schedules?all=true';
+      const d = await api(url);
+      const all = d.schedules || [];
+      const items = filter === 'all' ? all : all.filter(s => s.status === filter);
+      const emptyLabel = filter === 'all' ? 'No schedules yet.' : `No ${filter} schedules.`;
+      $('schedulesList').innerHTML = items.length ? items.map(s => {
+        const isActive = s.status === 'active';
+        const nextStr = (isActive && s.next_run > 0) ? ` · Next: ${new Date(s.next_run * 1000).toLocaleString()}` : '';
         return `
         <div class="row-item">
           <div class="row-main">
-            <div class="row-title">#${s.id} <span class="badge green">${esc(s.status)}</span> <code>${esc(s.expression)}</code></div>
+            <div class="row-title">#${s.id} <span class="badge ${isActive ? 'green' : ''}">${esc(s.status)}</span> <code>${esc(s.expression)}</code></div>
             <div class="row-sub">${esc(s.human_desc)}${nextStr}</div>
           </div>
           <div style="display:flex;gap:5px;">
             <button class="pill-btn good" onclick="runSched(${s.id})">▶</button>
-            <button class="pill-btn danger" onclick="cancelSched(${s.id})">✕</button>
+            ${isActive ? `<button class="pill-btn danger" onclick="cancelSched(${s.id})">✕</button>` : ''}
           </div>
         </div>
       `;
-      }).join('') : '<div class="card-meta">No active schedules.</div>';
+      }).join('') : `<div class="card-meta">${emptyLabel}</div>`;
     }
     window.runSched = async id => { await api(`/api/schedules/${id}/run`, { method: 'POST' }); loadSchedules(); };
     window.cancelSched = async id => { await api(`/api/schedules/${id}/cancel`, { method: 'POST' }); loadSchedules(); };
     $('btnRefreshSched').onclick = loadSchedules;
+    $('schedStatusFilter').onchange = loadSchedules;
     $('btnAddSched').onclick = async () => {
       const schedule_type = $('schedType').value;
       const expression = $('schedExpr').value.trim();
