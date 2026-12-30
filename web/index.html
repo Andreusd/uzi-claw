@@ -835,18 +835,22 @@
 
     async function loadSchedules() {
       const d = await api('/api/schedules');
-      $('schedulesList').innerHTML = (d.schedules || []).length ? d.schedules.map(s => `
+      const active = (d.schedules || []).filter(s => s.status === 'active');
+      $('schedulesList').innerHTML = active.length ? active.map(s => {
+        const nextStr = s.next_run > 0 ? ` · Next: ${new Date(s.next_run * 1000).toLocaleString()}` : '';
+        return `
         <div class="row-item">
           <div class="row-main">
-            <div class="row-title">#${s.id} <span class="badge ${s.status === 'active' ? 'green' : ''}">${esc(s.status)}</span> <code>${esc(s.expression)}</code></div>
-            <div class="row-sub">${esc(s.human_desc)} · Next: ${new Date(s.next_run * 1000).toLocaleString()}</div>
+            <div class="row-title">#${s.id} <span class="badge green">${esc(s.status)}</span> <code>${esc(s.expression)}</code></div>
+            <div class="row-sub">${esc(s.human_desc)}${nextStr}</div>
           </div>
           <div style="display:flex;gap:5px;">
             <button class="pill-btn good" onclick="runSched(${s.id})">▶</button>
-            ${s.status === 'active' ? `<button class="pill-btn danger" onclick="cancelSched(${s.id})">✕</button>` : ''}
+            <button class="pill-btn danger" onclick="cancelSched(${s.id})">✕</button>
           </div>
         </div>
-      `).join('') : '<div class="card-meta">No schedules yet.</div>';
+      `;
+      }).join('') : '<div class="card-meta">No active schedules.</div>';
     }
     window.runSched = async id => { await api(`/api/schedules/${id}/run`, { method: 'POST' }); loadSchedules(); };
     window.cancelSched = async id => { await api(`/api/schedules/${id}/cancel`, { method: 'POST' }); loadSchedules(); };

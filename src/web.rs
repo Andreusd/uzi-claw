@@ -573,11 +573,21 @@ async fn api_mesh_cancel(
     axum::Json(json!({"ok": cancelled})).into_response()
 }
 
-async fn api_schedules_list(State(ctx): State<Arc<WebContext>>, headers: HeaderMap) -> Response {
+#[derive(Deserialize, Default)]
+struct ScheduleListQuery {
+    all: Option<bool>,
+}
+
+async fn api_schedules_list(
+    State(ctx): State<Arc<WebContext>>,
+    headers: HeaderMap,
+    Query(q): Query<ScheduleListQuery>,
+) -> Response {
     if !ctx.check_auth(&headers, None) {
         return (StatusCode::UNAUTHORIZED, axum::Json(json!({"error": "unauthorized"}))).into_response();
     }
-    let schedules = ctx.scheduler.db().list_schedules(None, false).unwrap_or_default();
+    let active_only = !q.all.unwrap_or(false);
+    let schedules = ctx.scheduler.db().list_schedules(None, active_only).unwrap_or_default();
     axum::Json(json!({"schedules": schedules})).into_response()
 }
 
