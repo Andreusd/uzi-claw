@@ -534,9 +534,600 @@ impl ScheduleDb {
     }
 }
 
+// =========================================================================
+// Local Web Messenger persistence (web_chat.db)
+// =========================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebAttachment {
+    pub id: String,
+    pub stored_name: String,
+    pub name: String,
+    pub path: String,
+    pub mime: String,
+    pub size: u64,
+    /// "image" | "video" | "audio" | "file"
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebToolStep {
+    pub name: String,
+    pub desc: String,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebTopicRecord {
+    pub id: String,
+    pub title: String,
+    pub pinned: bool,
+    pub harness: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub mode: Option<String>,
+    pub autopilot: bool,
+    pub cwd: String,
+    pub conversation_id: Option<String>,
+    pub created_at: f64,
+    pub updated_at: f64,
+    #[serde(default)]
+    pub message_count: i64,
+    #[serde(default)]
+    pub last_message_preview: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebMessageRecord {
+    pub id: i64,
+    pub topic_id: String,
+    pub role: String,
+    pub content: String,
+    pub thoughts: Option<String>,
+    pub tools: Vec<WebToolStep>,
+    pub attachments: Vec<WebAttachment>,
+    /// "done" | "running" | "queued" | "cancelled" | "error"
+    pub status: String,
+    pub error: Option<String>,
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub duration_secs: Option<f64>,
+    pub total_tokens: Option<i64>,
+    pub created_at: f64,
+    pub updated_at: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct WebChatDb {
+    path: PathBuf,
+}
+
+impl WebChatDb {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let db = Self { path };
+        db.ensure_schema()?;
+        db.recover_interrupted_runs()?;
+        Ok(db)
+    }
+
+    fn connect(&self) -> Result<Connection> {
+        let conn = Connection::open(&self.path)
+            .with_context(|| format!("Failed to open web chat DB {}", self.path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let _ = conn.execute_batch("PRAGMA foreign_keys=ON;");
+        Ok(conn)
+    }
+
+    fn ensure_schema(&self) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA foreign_keys=ON;
+             CREATE TABLE IF NOT EXISTS web_topics (
+                 id TEXT PRIMARY KEY,
+                 title TEXT NOT NULL,
+                 pinned INTEGER NOT NULL DEFAULT 0,
+                 harness TEXT NOT NULL,
+                 model TEXT,
+                 effort TEXT,
+                 mode TEXT,
+                 autopilot INTEGER NOT NULL DEFAULT 1,
+                 cwd TEXT NOT NULL,
+                 conversation_id TEXT,
+                 created_at REAL NOT NULL,
+                 updated_at REAL NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS web_messages (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 topic_id TEXT NOT NULL REFERENCES web_topics(id) ON DELETE CASCADE,
+                 role TEXT NOT NULL,
+                 content TEXT NOT NULL,
+                 thoughts TEXT,
+                 tools_json TEXT,
+                 attachments_json TEXT,
+                 status TEXT NOT NULL,
+                 error TEXT,
+                 harness TEXT,
+                 model TEXT,
+                 duration_secs REAL,
+                 total_tokens INTEGER,
+                 created_at REAL NOT NULL,
+                 updated_at REAL NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_web_messages_topic ON web_messages(topic_id, id);
+             CREATE TABLE IF NOT EXISTS web_media (
+                 id TEXT PRIMARY KEY,
+                 stored_name TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 path TEXT NOT NULL,
+                 mime TEXT NOT NULL,
+                 size INTEGER NOT NULL,
+                 kind TEXT NOT NULL,
+                 created_at REAL NOT NULL
+             );",
+        )?;
+        Ok(())
+    }
+
+    /// Marks any leftover running/queued messages from a prior process restart as cancelled.
+    fn recover_interrupted_runs(&self) -> Result<()> {
+        let conn = self.connect()?;
+        let now = now_unix_f64();
+        conn.execute(
+            "UPDATE web_messages
+             SET status = 'cancelled',
+                 error = COALESCE(error, 'Interrupted by service restart'),
+                 updated_at = ?1
+             WHERE status IN ('running', 'queued')",
+            params![now],
+        )?;
+        Ok(())
+    }
+
+    pub fn ensure_default_topic(&self, default_harness: &str, default_cwd: &str, default_autopilot: bool) -> Result<WebTopicRecord> {
+        let topics = self.list_topics()?;
+        if let Some(first) = topics.into_iter().next() {
+            return Ok(first);
+        }
+        self.create_topic(
+            "General",
+            default_harness,
+            None,
+            None,
+            None,
+            default_autopilot,
+            default_cwd,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_topic(
+        &self,
+        title: &str,
+        harness: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+        mode: Option<&str>,
+        autopilot: bool,
+        cwd: &str,
+        conversation_id: Option<&str>,
+    ) -> Result<WebTopicRecord> {
+        let conn = self.connect()?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = now_unix_f64();
+        let clean_title = title.trim();
+        let final_title = if clean_title.is_empty() { "New Chat" } else { clean_title };
+        conn.execute(
+            "INSERT INTO web_topics
+             (id, title, pinned, harness, model, effort, mode, autopilot, cwd, conversation_id, created_at, updated_at)
+             VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                id,
+                final_title,
+                harness,
+                model,
+                effort,
+                mode,
+                if autopilot { 1 } else { 0 },
+                cwd,
+                conversation_id,
+                now,
+                now
+            ],
+        )?;
+        Ok(WebTopicRecord {
+            id,
+            title: final_title.to_string(),
+            pinned: false,
+            harness: harness.to_string(),
+            model: model.map(str::to_string),
+            effort: effort.map(str::to_string),
+            mode: mode.map(str::to_string),
+            autopilot,
+            cwd: cwd.to_string(),
+            conversation_id: conversation_id.map(str::to_string),
+            created_at: now,
+            updated_at: now,
+            message_count: 0,
+            last_message_preview: None,
+        })
+    }
+
+    pub fn get_topic(&self, topic_id: &str) -> Result<Option<WebTopicRecord>> {
+        let conn = self.connect()?;
+        let row = conn
+            .query_row(
+                "SELECT t.id, t.title, t.pinned, t.harness, t.model, t.effort, t.mode, t.autopilot,
+                        t.cwd, t.conversation_id, t.created_at, t.updated_at,
+                        (SELECT COUNT(*) FROM web_messages m WHERE m.topic_id = t.id),
+                        (SELECT COALESCE(NULLIF(m.content, ''), m.error) FROM web_messages m WHERE m.topic_id = t.id ORDER BY m.id DESC LIMIT 1)
+                 FROM web_topics t WHERE t.id = ?1",
+                params![topic_id],
+                Self::map_topic_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_topics(&self) -> Result<Vec<WebTopicRecord>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT t.id, t.title, t.pinned, t.harness, t.model, t.effort, t.mode, t.autopilot,
+                    t.cwd, t.conversation_id, t.created_at, t.updated_at,
+                    (SELECT COUNT(*) FROM web_messages m WHERE m.topic_id = t.id),
+                    (SELECT COALESCE(NULLIF(m.content, ''), m.error) FROM web_messages m WHERE m.topic_id = t.id ORDER BY m.id DESC LIMIT 1)
+             FROM web_topics t
+             ORDER BY t.pinned DESC, t.updated_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], Self::map_topic_row)?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(rows)
+    }
+
+    fn map_topic_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WebTopicRecord> {
+        let preview_raw: Option<String> = r.get(13)?;
+        let last_message_preview = preview_raw.map(|s| {
+            let single = s.replace('\n', " ");
+            let trimmed = single.trim();
+            if trimmed.chars().count() > 90 {
+                let head: String = trimmed.chars().take(89).collect();
+                format!("{head}…")
+            } else {
+                trimmed.to_string()
+            }
+        });
+        Ok(WebTopicRecord {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            pinned: r.get::<_, i64>(2)? != 0,
+            harness: r.get(3)?,
+            model: r.get(4)?,
+            effort: r.get(5)?,
+            mode: r.get(6)?,
+            autopilot: r.get::<_, i64>(7)? != 0,
+            cwd: r.get(8)?,
+            conversation_id: r.get(9)?,
+            created_at: r.get(10)?,
+            updated_at: r.get(11)?,
+            message_count: r.get(12)?,
+            last_message_preview,
+        })
+    }
+
+    pub fn update_topic(&self, rec: &WebTopicRecord) -> Result<()> {
+        let conn = self.connect()?;
+        let now = now_unix_f64();
+        conn.execute(
+            "UPDATE web_topics
+             SET title = ?1, pinned = ?2, harness = ?3, model = ?4, effort = ?5,
+                 mode = ?6, autopilot = ?7, cwd = ?8, conversation_id = ?9, updated_at = ?10
+             WHERE id = ?11",
+            params![
+                rec.title,
+                if rec.pinned { 1 } else { 0 },
+                rec.harness,
+                rec.model,
+                rec.effort,
+                rec.mode,
+                if rec.autopilot { 1 } else { 0 },
+                rec.cwd,
+                rec.conversation_id,
+                now,
+                rec.id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn touch_topic(&self, topic_id: &str, conversation_id: Option<&str>) -> Result<()> {
+        let conn = self.connect()?;
+        let now = now_unix_f64();
+        if let Some(cid) = conversation_id {
+            conn.execute(
+                "UPDATE web_topics SET conversation_id = ?1, updated_at = ?2 WHERE id = ?3",
+                params![cid, now, topic_id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE web_topics SET updated_at = ?1 WHERE id = ?2",
+                params![now, topic_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_topic(&self, topic_id: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        let n = conn.execute("DELETE FROM web_topics WHERE id = ?1", params![topic_id])?;
+        Ok(n > 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_message(
+        &self,
+        topic_id: &str,
+        role: &str,
+        content: &str,
+        attachments: &[WebAttachment],
+        status: &str,
+        harness: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<WebMessageRecord> {
+        let conn = self.connect()?;
+        let now = now_unix_f64();
+        let att_json = if attachments.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(attachments)?)
+        };
+        conn.execute(
+            "INSERT INTO web_messages
+             (topic_id, role, content, thoughts, tools_json, attachments_json, status, error, harness, model, duration_secs, total_tokens, created_at, updated_at)
+             VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5, NULL, ?6, ?7, NULL, NULL, ?8, ?9)",
+            params![topic_id, role, content, att_json, status, harness, model, now, now],
+        )?;
+        let id = conn.last_insert_rowid();
+        conn.execute(
+            "UPDATE web_topics SET updated_at = ?1 WHERE id = ?2",
+            params![now, topic_id],
+        )?;
+        Ok(WebMessageRecord {
+            id,
+            topic_id: topic_id.to_string(),
+            role: role.to_string(),
+            content: content.to_string(),
+            thoughts: None,
+            tools: Vec::new(),
+            attachments: attachments.to_vec(),
+            status: status.to_string(),
+            error: None,
+            harness: harness.map(str::to_string),
+            model: model.map(str::to_string),
+            duration_secs: None,
+            total_tokens: None,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_message(
+        &self,
+        msg_id: i64,
+        content: &str,
+        thoughts: Option<&str>,
+        tools: &[WebToolStep],
+        attachments: &[WebAttachment],
+        status: &str,
+        error: Option<&str>,
+        model: Option<&str>,
+        duration_secs: Option<f64>,
+        total_tokens: Option<i64>,
+    ) -> Result<()> {
+        let conn = self.connect()?;
+        let now = now_unix_f64();
+        let tools_json = if tools.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(tools)?)
+        };
+        let att_json = if attachments.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(attachments)?)
+        };
+        conn.execute(
+            "UPDATE web_messages
+             SET content = ?1, thoughts = ?2, tools_json = ?3, attachments_json = ?4,
+                 status = ?5, error = ?6, model = COALESCE(?7, model),
+                 duration_secs = ?8, total_tokens = ?9, updated_at = ?10
+             WHERE id = ?11",
+            params![
+                content,
+                thoughts,
+                tools_json,
+                att_json,
+                status,
+                error,
+                model,
+                duration_secs,
+                total_tokens,
+                now,
+                msg_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_message_status(&self, msg_id: i64, status: &str, error: Option<&str>) -> Result<()> {
+        let conn = self.connect()?;
+        let now = now_unix_f64();
+        conn.execute(
+            "UPDATE web_messages SET status = ?1, error = COALESCE(?2, error), updated_at = ?3 WHERE id = ?4",
+            params![status, error, now, msg_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_messages(&self, topic_id: &str, limit: usize) -> Result<Vec<WebMessageRecord>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, topic_id, role, content, thoughts, tools_json, attachments_json,
+                    status, error, harness, model, duration_secs, total_tokens, created_at, updated_at
+             FROM (
+                 SELECT id, topic_id, role, content, thoughts, tools_json, attachments_json,
+                        status, error, harness, model, duration_secs, total_tokens, created_at, updated_at
+                 FROM web_messages
+                 WHERE topic_id = ?1
+                 ORDER BY id DESC
+                 LIMIT ?2
+             )
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![topic_id, limit as i64], |r| {
+                let tools_raw: Option<String> = r.get(5)?;
+                let att_raw: Option<String> = r.get(6)?;
+                let tools = tools_raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Vec<WebToolStep>>(s).ok())
+                    .unwrap_or_default();
+                let attachments = att_raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Vec<WebAttachment>>(s).ok())
+                    .unwrap_or_default();
+                Ok(WebMessageRecord {
+                    id: r.get(0)?,
+                    topic_id: r.get(1)?,
+                    role: r.get(2)?,
+                    content: r.get(3)?,
+                    thoughts: r.get(4)?,
+                    tools,
+                    attachments,
+                    status: r.get(7)?,
+                    error: r.get(8)?,
+                    harness: r.get(9)?,
+                    model: r.get(10)?,
+                    duration_secs: r.get(11)?,
+                    total_tokens: r.get(12)?,
+                    created_at: r.get(13)?,
+                    updated_at: r.get(14)?,
+                })
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(rows)
+    }
+
+    pub fn save_media(&self, att: &WebAttachment) -> Result<()> {
+        let conn = self.connect()?;
+        let now = now_unix_f64();
+        conn.execute(
+            "INSERT OR REPLACE INTO web_media (id, stored_name, name, path, mime, size, kind, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                att.id,
+                att.stored_name,
+                att.name,
+                att.path,
+                att.mime,
+                att.size as i64,
+                att.kind,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_media(&self, media_id: &str) -> Result<Option<WebAttachment>> {
+        let conn = self.connect()?;
+        let row = conn
+            .query_row(
+                "SELECT id, stored_name, name, path, mime, size, kind FROM web_media WHERE id = ?1",
+                params![media_id],
+                |r| {
+                    Ok(WebAttachment {
+                        id: r.get(0)?,
+                        stored_name: r.get(1)?,
+                        name: r.get(2)?,
+                        path: r.get(3)?,
+                        mime: r.get(4)?,
+                        size: r.get::<_, i64>(5)?.max(0) as u64,
+                        kind: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_chat_db_topics_messages_media_and_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("web_chat.db");
+        let db = WebChatDb::open(&db_path).unwrap();
+
+        let t1 = db.ensure_default_topic("agy", "/tmp", true).unwrap();
+        assert_eq!(t1.title, "General");
+
+        let mut t2 = db
+            .create_topic("Rust Refactor", "claude", Some("sonnet"), Some("high"), None, true, "/tmp", None)
+            .unwrap();
+        t2.pinned = true;
+        db.update_topic(&t2).unwrap();
+
+        let att = WebAttachment {
+            id: "att-1".into(),
+            stored_name: "att-1_pic.png".into(),
+            name: "pic.png".into(),
+            path: "/tmp/att-1_pic.png".into(),
+            mime: "image/png".into(),
+            size: 1234,
+            kind: "image".into(),
+        };
+        db.save_media(&att).unwrap();
+        assert_eq!(db.get_media("att-1").unwrap().unwrap().name, "pic.png");
+
+        let m_user = db
+            .add_message(&t2.id, "user", "Check this screenshot", &[att.clone()], "done", Some("claude"), None)
+            .unwrap();
+        assert_eq!(m_user.attachments.len(), 1);
+
+        let m_asst = db
+            .add_message(&t2.id, "assistant", "", &[], "running", Some("claude"), None)
+            .unwrap();
+        assert_eq!(m_asst.status, "running");
+
+        // Re-opening recovers interrupted 'running' runs cleanly
+        let db2 = WebChatDb::open(&db_path).unwrap();
+        let msgs = db2.list_messages(&t2.id, 50).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1].status, "cancelled");
+
+        // Pinned topic comes first
+        let topics = db2.list_topics().unwrap();
+        assert_eq!(topics.len(), 2);
+        assert_eq!(topics[0].id, t2.id);
+        assert!(topics[0].pinned);
+        assert_eq!(topics[0].message_count, 2);
+
+        // Cascade delete
+        assert!(db2.delete_topic(&t2.id).unwrap());
+        assert!(db2.list_messages(&t2.id, 50).unwrap().is_empty());
+    }
 
     #[test]
     fn session_db_migrates_and_roundtrips() {
