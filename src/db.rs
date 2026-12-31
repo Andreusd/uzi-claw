@@ -695,7 +695,7 @@ impl WebChatDb {
             return Ok(first);
         }
         self.create_topic(
-            "General",
+            "New Chat",
             default_harness,
             None,
             None,
@@ -1081,7 +1081,7 @@ mod tests {
         let db = WebChatDb::open(&db_path).unwrap();
 
         let t1 = db.ensure_default_topic("agy", "/tmp", true).unwrap();
-        assert_eq!(t1.title, "General");
+        assert_eq!(t1.title, "New Chat");
 
         let mut t2 = db
             .create_topic("Rust Refactor", "claude", Some("sonnet"), Some("high"), None, true, "/tmp", None)
